@@ -2,7 +2,7 @@
 
 Bot multifuncional para Discord com moderação, economia, aventuras, companheiros, minijogos, música e ferramentas para a comunidade.
 
-![Apresentação do Aru e seus módulos](assets/aru-overview.png)
+![Painel de gerenciamento do Aru](assets/aru-painel.png)
 
 ## Recursos
 
