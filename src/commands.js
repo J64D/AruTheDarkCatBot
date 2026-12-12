@@ -4,6 +4,7 @@ const {
   PermissionFlagsBits,
   SlashCommandBuilder,
 } = require('discord.js');
+const community = require('./community');
 
 const commands = [
   new SlashCommandBuilder()
@@ -71,7 +72,7 @@ const commands = [
     .setName('retomar').setDescription('Retoma a música pausada.'),
   new SlashCommandBuilder()
     .setName('parar').setDescription('Para a música e limpa a fila.'),
-].map(command => command.toJSON());
+].map(command => command.toJSON()).concat(community.commands);
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return 'ao vivo';
@@ -85,9 +86,12 @@ function helpEmbed() {
     .setTitle('Aru • Central de comandos')
     .setDescription('Ferramentas para cuidar da comunidade e curtir música.')
     .addFields(
-      { name: 'Comunidade', value: '`/anunciar` publica no canal atual.' },
+      { name: 'Aventura e RPG', value: '`/aventura`, `/saldo`, `/loja`, `/companheiro`, `/sonho`, `/conquistas`' },
+      { name: 'Interação e jogos', value: '`/carinho`, `/brincar`, `/abraco`, `/trivia`, `/sombra-ou-luz`, `/esconde-esconde`' },
+      { name: 'Personalização', value: '`/personalidade`, `/estudio`, `/moeda`, `/planos`' },
+      { name: 'Comunidade', value: '`/anunciar`, `/boasvindas`, `/ticket`, `/servidor`' },
       { name: 'Moderação', value: '`/limpar`, `/expulsar`, `/banir`, `/timeout`, `/untimeout`' },
-      { name: 'Cargos e membros', value: '`/cargo adicionar`, `/cargo remover`, `/cargos`, `/usuario`, `/avatar`' },
+      { name: 'Cargos e membros', value: '`/cargo adicionar`, `/cargo remover`, `/cargos`, `/usuario`, `/avatar`, `/seguranca`' },
       { name: 'Música', value: '`/play`, `/fila`, `/pular`, `/pausar`, `/retomar`, `/parar`' },
       { name: 'Utilidades', value: '`/ping`, `/servidor`, `/ajuda`' },
     )
@@ -97,6 +101,10 @@ function helpEmbed() {
 async function execute(interaction, music) {
   const { commandName, guild, options } = interaction;
   const respond = (content, ephemeral = true) => interaction.reply({ content, ephemeral });
+
+  if (community.commands.some(command => command.name === commandName)) {
+    return community.execute(interaction);
+  }
 
   if (commandName === 'ajuda') return interaction.reply({ embeds: [helpEmbed()], ephemeral: true });
   if (commandName === 'ping') return respond(`Pong! Latencia: **${interaction.client.ws.ping} ms**.`);
