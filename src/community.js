@@ -227,7 +227,7 @@ async function execute(interaction) {
       data.pet = { name: options.getString('nome', true).trim(), bond: 1, fedAt: 0 };
       addAchievement(data, 'Amigo dos Bichinhos');
       save();
-      return reply(`🐾 **${data.pet.name}** agora faz parte da sua aventura! Use `/companheiro status` para ver como está.`);
+      return reply(`🐾 **${data.pet.name}** agora faz parte da sua aventura! Use \`/companheiro status\` para ver como está.`);
     }
     if (!data.pet) return reply('Você ainda não tem companheiro. Adote um com `/companheiro adotar`.');
     if (action === 'status') return reply(`🐈 **${data.pet.name}** está com você! Vínculo: **${data.pet.bond}/10**. Biscoitos: **${data.inventory.biscoito ?? 0}**.`);
