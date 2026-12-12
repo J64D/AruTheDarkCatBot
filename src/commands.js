@@ -89,7 +89,7 @@ function helpEmbed() {
       { name: 'Aventura e RPG', value: '`/aventura`, `/saldo`, `/loja`, `/companheiro`, `/sonho`, `/conquistas`' },
       { name: 'Interação e jogos', value: '`/carinho`, `/brincar`, `/abraco`, `/trivia`, `/sombra-ou-luz`, `/esconde-esconde`' },
       { name: 'Personalização', value: '`/personalidade`, `/estudio`, `/moeda`, `/planos`' },
-      { name: 'Comunidade', value: '`/anunciar`, `/boasvindas`, `/ticket`, `/servidor`' },
+      { name: 'Comunidade', value: '`/anunciar`, `/boasvindas`, `/ticket`, `/ticket-fechar`, `/servidor`' },
       { name: 'Moderação', value: '`/limpar`, `/expulsar`, `/banir`, `/timeout`, `/untimeout`' },
       { name: 'Cargos e membros', value: '`/cargo adicionar`, `/cargo remover`, `/cargos`, `/usuario`, `/avatar`, `/seguranca`' },
       { name: 'Música', value: '`/play`, `/fila`, `/pular`, `/pausar`, `/retomar`, `/parar`' },

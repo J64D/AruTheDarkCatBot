@@ -1,6 +1,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   EmbedBuilder,
   PermissionFlagsBits,
@@ -29,6 +32,7 @@ function guildData(guildId) {
   const guild = state.guilds[guildId];
   guild.members ??= {};
   guild.security ??= { antiSpam: true, blockLinks: false, blockedWords: [] };
+  guild.security.blockedWords ??= [];
   return guild;
 }
 
@@ -56,6 +60,16 @@ function currencyName(guildId) {
 
 function rewardLine(amount, guildId) {
   return `**+${amount} ${currencyName(guildId)}**`;
+}
+
+function personalityLine(member) {
+  const lines = {
+    aventureiro: 'A próxima jornada já está chamando!',
+    mistico: 'As sombras guardam caminhos que só você consegue ver.',
+    fofo: 'Aru está orgulhoso de você! 🐾',
+    zoeiro: 'Foi fácil demais... ou o tesouro ficou com pena de você?',
+  };
+  return lines[member.personality] ?? lines.aventureiro;
 }
 
 function cooldown(member, key, durationMs) {
@@ -116,9 +130,8 @@ const commands = [
   new SlashCommandBuilder().setName('abraco').setDescription('Envie um abraço para alguém.')
     .addUserOption(o => o.setName('membro').setDescription('Quem receberá o abraço.').setRequired(true)),
   new SlashCommandBuilder().setName('sonho').setDescription('Consulte seu oráculo diário e receba uma recompensa.'),
-  new SlashCommandBuilder().setName('trivia').setDescription('Responda a uma pergunta e ganhe moedas.')
-    .addStringOption(o => o.setName('resposta').setDescription('Sua resposta.').setRequired(true)
-      .addChoices({ name: 'Opção A', value: '0' }, { name: 'Opção B', value: '1' }, { name: 'Opção C', value: '2' })),
+  new SlashCommandBuilder().setName('sombras').setDescription('Consulte a mensagem diária do oráculo das sombras.'),
+  new SlashCommandBuilder().setName('trivia').setDescription('Responda a uma pergunta e ganhe moedas.'),
   new SlashCommandBuilder().setName('sombra-ou-luz').setDescription('Escolha um lado e teste sua sorte.')
     .addStringOption(o => o.setName('escolha').setDescription('Seu palpite.').setRequired(true)
       .addChoices({ name: 'Sombra', value: 'sombra' }, { name: 'Luz', value: 'luz' })),
@@ -146,13 +159,17 @@ const commands = [
     .addSubcommand(s => s.setName('palavra').setDescription('Adicione ou remova uma palavra bloqueada.')
       .addStringOption(o => o.setName('acao').setDescription('O que deseja fazer?').setRequired(true)
         .addChoices({ name: 'Adicionar', value: 'adicionar' }, { name: 'Remover', value: 'remover' }))
-      .addStringOption(o => o.setName('texto').setDescription('Palavra ou expressão (até 40 caracteres).').setMaxLength(40).setRequired(true))),
+      .addStringOption(o => o.setName('texto').setDescription('Palavra ou expressão (até 40 caracteres).').setMaxLength(40).setRequired(true)))
+    .addSubcommand(s => s.setName('alerta').setDescription('Configure alertas de entrada em massa.')
+      .addBooleanOption(o => o.setName('ativo').setDescription('Alertar quando muitas contas entrarem juntas?').setRequired(true))),
   new SlashCommandBuilder().setName('ticket').setDescription('Abra um canal privado para falar com a equipe.'),
+  new SlashCommandBuilder().setName('ticket-fechar').setDescription('Feche o ticket privado atual.'),
   new SlashCommandBuilder().setName('planos').setDescription('Conheça as opções de personalização do Aru.'),
 ].map(command => command.toJSON());
 
 async function execute(interaction) {
   const { commandName, guildId, guild, user, options } = interaction;
+  if (!guildId || !guild) return interaction.reply({ content: 'Este comando só pode ser usado dentro de um servidor.', ephemeral: true });
   const data = memberData(guildId, user.id);
   const server = guildData(guildId);
   const reply = content => interaction.reply({ content, ephemeral: true });
@@ -167,7 +184,7 @@ async function execute(interaction) {
     data.stats.adventures += 1;
     if (data.stats.adventures >= 5) addAchievement(data, 'Explorador das Sombras');
     const embed = new EmbedBuilder().setColor(0xc8102e).setTitle(`🐾 ${story.title}`)
-      .setDescription(`${story.text}\n\n${rewardLine(reward, guildId)} • **+25 XP**`)
+      .setDescription(`${story.text}\n\n_${personalityLine(data)}_\n${rewardLine(reward, guildId)} • **+25 XP**`)
       .setFooter({ text: `Aventura ${data.stats.adventures} • Aru` });
     save();
     return interaction.reply({ embeds: [embed] });
@@ -234,7 +251,7 @@ async function execute(interaction) {
     if (target.bot || target.id === user.id) return reply('Escolha outra pessoa da comunidade para essa interação.');
     const remaining = cooldown(data, 'social', 30_000);
     if (remaining) return reply('Espere um pouquinho antes de interagir novamente.');
-    data.reputation += 1;
+    memberData(guildId, target.id).reputation += 1;
     data.xp += 3;
     const lines = {
       carinho: `💖 ${user} enviou um carinho para ${target}. Que gesto fofo!`,
@@ -245,7 +262,7 @@ async function execute(interaction) {
     return interaction.reply({ content: `${lines[commandName]}\n**+1 reputação • +3 XP**`, allowedMentions: { users: [target.id] } });
   }
 
-  if (commandName === 'sonho') {
+  if (commandName === 'sonho' || commandName === 'sombras') {
     const remaining = cooldown(data, 'dream', 24 * 60 * 60 * 1000);
     if (remaining) return reply(`O oráculo volta a falar com você em **${Math.ceil(remaining / 60)} h**.`);
     const reward = 20 + Math.floor(Math.random() * 21);
@@ -255,17 +272,32 @@ async function execute(interaction) {
     if (data.stats.dreams >= 7) addAchievement(data, 'Sonhador da Noite');
     save();
     return interaction.reply({ embeds: [new EmbedBuilder().setColor(0xc8102e).setTitle('🔮 Oráculo das Sombras')
-      .setDescription(`_${dreams[Math.floor(Math.random() * dreams.length)]}_\n\n${rewardLine(reward, guildId)} • **+10 XP**`)] });
+      .setDescription(`_${dreams[Math.floor(Math.random() * dreams.length)]}_\n\n_${personalityLine(data)}_\n${rewardLine(reward, guildId)} • **+10 XP**`)] });
   }
 
   if (commandName === 'trivia') {
     const question = trivia[Math.floor(Math.random() * trivia.length)];
-    const answer = Number(options.getString('resposta', true));
-    const correctIndex = question.answers.indexOf(question.correct);
-    const isCorrect = answer === correctIndex;
-    if (isCorrect) { data.coins += 20; data.xp += 10; }
-    save();
-    return reply(`🧠 **${question.question}**\n${isCorrect ? `Resposta certa! ${rewardLine(20, guildId)} • +10 XP` : `Não foi dessa vez! A resposta era **${question.correct}**.`}`);
+    const row = new ActionRowBuilder().addComponents(question.answers.map((answer, index) =>
+      new ButtonBuilder().setCustomId(`trivia:${index}`).setLabel(answer).setStyle(ButtonStyle.Secondary)));
+    const response = await interaction.reply({
+      embeds: [new EmbedBuilder().setColor(0xc8102e).setTitle('🧠 Trivia das Sombras').setDescription(question.question)],
+      components: [row], ephemeral: true, fetchReply: true,
+    });
+    const collector = response.createMessageComponentCollector({
+      filter: button => button.user.id === user.id && button.customId.startsWith('trivia:'),
+      time: 45_000, max: 1,
+    });
+    collector.on('collect', async button => {
+      const answer = Number(button.customId.split(':')[1]);
+      const won = question.answers[answer] === question.correct;
+      if (won) { data.coins += 20; data.xp += 10; }
+      save();
+      await button.update({ content: won ? `Resposta certa! ${rewardLine(20, guildId)} • +10 XP` : `Não foi dessa vez! A resposta era **${question.correct}**.`, embeds: [], components: [] });
+    });
+    collector.on('end', collected => {
+      if (!collected.size) interaction.editReply({ content: 'O tempo da pergunta acabou. Tente novamente com `/trivia`.', embeds: [], components: [] }).catch(() => {});
+    });
+    return;
   }
 
   if (commandName === 'sombra-ou-luz') {
@@ -329,6 +361,11 @@ async function execute(interaction) {
       save();
       return reply(`Proteção contra spam ${server.security.antiSpam ? 'ativada' : 'desativada'}.`);
     }
+    if (action === 'alerta') {
+      server.security.raidAlerts = options.getBoolean('ativo', true);
+      save();
+      return reply(`Alertas de entrada em massa ${server.security.raidAlerts ? 'ativados' : 'desativados'}.`);
+    }
     const verb = options.getString('acao', true);
     const word = options.getString('texto', true).trim().toLocaleLowerCase('pt-BR');
     const words = server.security.blockedWords;
@@ -350,10 +387,24 @@ async function execute(interaction) {
         { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
         { id: user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] },
         { id: interaction.client.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.ManageChannels] },
+        ...guild.roles.cache
+          .filter(role => role.id !== guild.roles.everyone.id && (role.permissions.has(PermissionFlagsBits.Administrator) || role.permissions.has(PermissionFlagsBits.ManageMessages)))
+          .map(role => ({ id: role.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory] })),
       ],
     });
     await channel.send({ content: `${user} abriu um pedido de suporte. A equipe poderá atender por aqui.`, allowedMentions: { users: [user.id] } });
     return interaction.editReply(`Seu canal privado de suporte foi criado: ${channel}.`);
+  }
+
+  if (commandName === 'ticket-fechar') {
+    const channel = interaction.channel;
+    const ownerId = channel?.topic?.match(/\((\d+)\)$/)?.[1];
+    const canClose = ownerId === user.id || interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels);
+    if (!channel?.name?.startsWith('ticket-') || !ownerId) return reply('Use este comando dentro de um canal de ticket.');
+    if (!canClose) return reply('Somente quem abriu o ticket ou a equipe de moderação pode fechá-lo.');
+    await interaction.reply({ content: 'Ticket fechado. Este canal será removido em alguns segundos.', ephemeral: true });
+    setTimeout(() => channel.delete(`Ticket fechado por ${user.tag}`).catch(() => {}), 5_000);
+    return;
   }
 
   if (commandName === 'planos') {
@@ -369,6 +420,7 @@ async function execute(interaction) {
 }
 
 const messageWindows = new Map();
+const joinWindows = new Map();
 async function onMessage(message) {
   if (!message.guild || message.author.bot || !message.member) return;
   if (message.member.permissions.has(PermissionFlagsBits.ManageMessages)) return;
@@ -398,15 +450,25 @@ async function onMessage(message) {
 }
 
 async function onMemberAdd(member) {
-  const channelId = guildData(member.guild.id).welcomeChannelId;
-  if (!channelId) return;
-  const channel = member.guild.channels.cache.get(channelId);
-  if (!channel?.isTextBased()) return;
-  const embed = new EmbedBuilder().setColor(0xc8102e).setTitle('🌑 Uma nova sombra chegou!')
-    .setDescription(`Boas-vindas, ${member}! Explore o servidor, conheça a comunidade e use `/ajuda` para descobrir o Aru.`)
-    .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
-    .setFooter({ text: `${member.guild.name} • membro ${member.guild.memberCount}` });
-  await channel.send({ embeds: [embed] }).catch(() => {});
+  const server = guildData(member.guild.id);
+  const welcomeChannel = server.welcomeChannelId ? member.guild.channels.cache.get(server.welcomeChannelId) : null;
+  if (welcomeChannel?.isTextBased()) {
+    const embed = new EmbedBuilder().setColor(0xc8102e).setTitle('🌑 Uma nova sombra chegou!')
+      .setDescription(`Boas-vindas, ${member}! Explore o servidor, conheça a comunidade e use \`/ajuda\` para descobrir o Aru.`)
+      .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
+      .setFooter({ text: `${member.guild.name} • membro ${member.guild.memberCount}` });
+    await welcomeChannel.send({ embeds: [embed] }).catch(() => {});
+  }
+  if (server.security.raidAlerts) {
+    const now = Date.now();
+    const recent = (joinWindows.get(member.guild.id) ?? []).filter(timestamp => now - timestamp < 15_000);
+    recent.push(now);
+    joinWindows.set(member.guild.id, recent);
+    if (recent.length === 6) {
+      const alertChannel = welcomeChannel ?? member.guild.systemChannel;
+      await alertChannel?.send('⚠️ **Alerta de segurança:** 6 membros entraram em menos de 15 segundos. A equipe deve verificar a atividade do servidor.').catch(() => {});
+    }
+  }
 }
 
 module.exports = { commands, execute, onMessage, onMemberAdd };
