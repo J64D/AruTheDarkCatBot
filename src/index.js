@@ -1,4 +1,6 @@
 require('dotenv').config();
+const http = require('http');
+http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Aru online'); }).listen(process.env.PORT || 3000, () => console.log('Keep-alive HTTP ativo.'));
 
 const { Client, Events, GatewayIntentBits } = require('discord.js');
 const { commands, execute } = require('./commands');
