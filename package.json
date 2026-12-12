@@ -1,0 +1,20 @@
+{
+  "name": "aru-the-dark-cat-bot",
+  "version": "1.0.0",
+  "description": "Bot de Discord para moderacao, cargos, musica e utilidades da comunidade.",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "deploy": "node src/deploy-commands.js"
+  },
+  "engines": {
+    "node": ">=20.18.0"
+  },
+  "dependencies": {
+    "@discordjs/voice": "^0.19.2",
+    "discord.js": "^14.28.1",
+    "dotenv": "^16.6.1",
+    "play-dl": "^1.9.7"
+  }
+}
