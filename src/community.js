@@ -471,4 +471,4 @@ async function onMemberAdd(member) {
   }
 }
 
-module.exports = { commands, execute, onMessage, onMemberAdd };
+module.exports = { commands, execute, onMessage, onMemberAdd, _internals: { addAchievement, cooldown, personalityLine, rewardLine, shopItems, trivia } };
