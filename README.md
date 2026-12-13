@@ -1,3 +1,5 @@
+[Português](README.md) | [English](README.en.md)
+
 <div align="center">
 
 # 🐈‍⬛ Aru — The Dark Cat
