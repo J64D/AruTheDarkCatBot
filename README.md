@@ -119,3 +119,9 @@ Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE) para mais det
 Feito com 🖤 pela **[Scarlet Studio](https://scarletstudio.com.br)** · Desenvolvido por [Jarod Silva](https://github.com/J64D)
 
 </div>
+
+## Limitações conhecidas
+
+- Hospedagem gratuita (Render free) hiberna após inatividade; o bot pode demorar a responder ao acordar.
+- Dados da comunidade em `data/community.json` resetam a cada redeploy — persistência em banco é o próximo passo (issue aberta).
+- Verificação oficial do app no Discord (equipe, Termos, Privacidade) ainda pendente.
