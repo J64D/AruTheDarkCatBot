@@ -4,7 +4,7 @@
 
 **Bot oficial da Scarlet Studio para Discord**
 
-Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de comunidade — em um único bot, com 40 comandos slash.
+Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de comunidade — em um único bot, com 41 comandos slash.
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20.18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![discord.js](https://img.shields.io/badge/discord.js-v14-5865F2?logo=discord&logoColor=white)](https://discord.js.org)
@@ -95,7 +95,7 @@ AruTheDarkCatBot/
 | Administração | `/boasvindas`, `/moeda`, `/estudio`, `/seguranca`, `/ticket`, `/ticket-fechar`, `/anunciar` |
 | Moderação | `/limpar`, `/expulsar`, `/banir`, `/timeout`, `/untimeout`, `/cargo`, `/cargos` |
 | Música | `/play`, `/fila`, `/pular`, `/pausar`, `/retomar`, `/parar` |
-| Utilidades | `/ajuda`, `/ping`, `/servidor`, `/usuario`, `/avatar`, `/planos` |
+| Utilidades | `/ajuda`, `/ping`, `/servidor`, `/usuario`, `/avatar`, `/planos`, `/sorteio` |
 
 Use `/seguranca` para configurar bloqueio de links, filtro de palavras, antispam e alertas de entradas em massa. A proteção contra spam aplica timeout de 1 minuto após seis mensagens em sete segundos. O Discord não permite apagar mensagens em lote com mais de 14 dias.
 
