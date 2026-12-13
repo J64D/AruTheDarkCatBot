@@ -10,6 +10,7 @@ Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de co
 [![discord.js](https://img.shields.io/badge/discord.js-v14-5865F2?logo=discord&logoColor=white)](https://discord.js.org)
 [![Status](https://img.shields.io/badge/status-online-success)](https://aru-discord-bot.onrender.com)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-MIT-blue)](LICENSE)
+[![CI](https://github.com/J64D/AruTheDarkCatBot/actions/workflows/ci.yml/badge.svg)](https://github.com/J64D/AruTheDarkCatBot/actions/workflows/ci.yml)
 
 [**➕ Adicionar o Aru ao seu servidor**](https://discord.com/oauth2/authorize?client_id=481494740370718731&permissions=1099783334998&integration_type=0&scope=bot+applications.commands)
 
