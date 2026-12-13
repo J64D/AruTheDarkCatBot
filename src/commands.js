@@ -60,6 +60,9 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
     .addStringOption(o => o.setName('mensagem').setDescription('Texto do anuncio.').setMaxLength(2000).setRequired(true)),
   new SlashCommandBuilder()
+    .setName('sorteio').setDescription('Sorteia um membro ou item da lista informada.')
+    .addStringOption(o => o.setName('itens').setDescription('Itens separados por vírgulas, ex.: Ana, Bruno, Carla.').setRequired(true)),
+  new SlashCommandBuilder()
     .setName('play').setDescription('Toca ou adiciona uma música à fila.')
     .addStringOption(o => o.setName('busca').setDescription('Nome da musica ou URL.').setRequired(true)),
   new SlashCommandBuilder()
@@ -89,7 +92,7 @@ function helpEmbed() {
       { name: 'Aventura e RPG', value: '`/aventura`, `/saldo`, `/loja`, `/companheiro`, `/sonho`, `/conquistas`' },
       { name: 'Interação e jogos', value: '`/carinho`, `/brincar`, `/abraco`, `/trivia`, `/sombra-ou-luz`, `/esconde-esconde`' },
       { name: 'Personalização', value: '`/personalidade`, `/estudio`, `/moeda`, `/planos`' },
-      { name: 'Comunidade', value: '`/anunciar`, `/boasvindas`, `/ticket`, `/ticket-fechar`, `/servidor`' },
+      { name: 'Comunidade', value: '`/anunciar`, `/boasvindas`, `/ticket`, `/ticket-fechar`, `/servidor`, `/sorteio`' },
       { name: 'Moderação', value: '`/limpar`, `/expulsar`, `/banir`, `/timeout`, `/untimeout`' },
       { name: 'Cargos e membros', value: '`/cargo adicionar`, `/cargo remover`, `/cargos`, `/usuario`, `/avatar`, `/seguranca`' },
       { name: 'Música', value: '`/play`, `/fila`, `/pular`, `/pausar`, `/retomar`, `/parar`' },
@@ -184,6 +187,15 @@ async function execute(interaction, music) {
   if (commandName === 'anunciar') {
     await interaction.channel.send({ embeds: [new EmbedBuilder().setColor(0x8b5cf6).setDescription(options.getString('mensagem', true)).setFooter({ text: `Anuncio por ${interaction.user.tag}` }).setTimestamp()] });
     return respond('Anúncio publicado.');
+  }
+  if (commandName === 'sorteio') {
+    const itens = (options.getString('itens', true) ?? '')
+      .split(',')
+      .map(item => item.trim())
+      .filter(Boolean);
+    if (itens.length < 2) return respond('Preciso de pelo menos dois itens para sortear. Separe os itens por vírgulas, ex.: `Ana, Bruno, Carla`.');
+    const vencedor = itens[Math.floor(Math.random() * itens.length)];
+    return interaction.reply({ content: `🎲 O Aru embaralhou tudo nas sombras e o escolhido foi: **${vencedor}**!` });
   }
 
   if (['play', 'fila', 'pular', 'pausar', 'retomar', 'parar'].includes(commandName)) {
