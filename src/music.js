@@ -121,68 +121,112 @@ function createQueue(guild, voiceChannel, textChannel) {
   return queue;
 }
 
-async function execute(interaction) {
+// Defer imediato: a interação do Discord expira em ~3s sem resposta inicial.
+// Qualquer checagem (voz, permissões, busca) acontece depois do defer, e
+// toda resposta sai por editReply. Se o próprio defer falhar, a interação
+// já expirou e não há o que responder — só logamos.
+async function deferImmediately(interaction) {
+  try {
+    await interaction.deferReply({ ephemeral: interaction.commandName === 'fila' });
+    console.log(`[música] /${interaction.commandName} deferido guild=${interaction.guildId} em ${new Date().toISOString()}`);
+    return true;
+  } catch (error) {
+    console.error(`[música] Falha ao deferir /${interaction.commandName} (interação expirada?):`, error);
+    return false;
+  }
+}
+
+async function executePlay(interaction, deps = {}) {
+  const resolve = deps.resolveTrack ?? resolveTrack;
+  const makeQueue = deps.createQueue ?? createQueue;
+  const queueMap = deps.queues ?? queues;
+  const startNext = deps.playNext ?? playNext;
   const guildId = interaction.guildId;
-  let queue = queues.get(guildId);
-  if (interaction.commandName === 'play') {
-    const voiceChannel = interaction.member.voice?.channel;
-    if (!voiceChannel) return interaction.reply({ content: 'Entre em um canal de voz antes de pedir uma música.', ephemeral: true });
-    const botMember = interaction.guild.members.me;
-    const permissions = voiceChannel.permissionsFor(botMember);
-    if (!permissions?.has(['Connect', 'Speak'])) return interaction.reply({ content: 'Preciso das permissões **Conectar** e **Falar** nesse canal.', ephemeral: true });
-    await interaction.deferReply();
-    const query = interaction.options.getString('busca', true);
-    let track;
-    try {
-      track = await resolveTrack(query);
-      if (!track) return interaction.editReply('Não encontrei essa música. Tente outro nome ou um link do YouTube.');
-    } catch (error) {
-      console.error('Falha ao buscar musica:', error);
-      const known = /^(Informe|Playlist ainda|Só consigo)/.test(error.message);
-      return interaction.editReply(known ? error.message : friendlyMusicError(error));
-    }
-    queue = queues.get(guildId) ?? createQueue(interaction.guild, voiceChannel, interaction.channel);
-    if (queue.connection.joinConfig.channelId !== voiceChannel.id) {
-      return interaction.editReply('A música já está tocando em outro canal de voz deste servidor.');
-    }
-    queue.textChannel = interaction.channel;
-    queue.tracks.push(track);
-    if (queue.player.state.status === AudioPlayerStatus.Idle) {
-      await interaction.editReply(`Adicionada: **${track.title}** (${formatDuration(track.duration)}).`);
-      void playNext(guildId);
-    } else {
-      await interaction.editReply(`Adicionada à fila: **${track.title}** (${formatDuration(track.duration)}). Posição: ${queue.tracks.length}.`);
-    }
-    return;
+
+  // interaction.member pode vir parcial (sem voice) ou null: busca o membro.
+  let member = interaction.member;
+  if (!member?.voice?.channel && interaction.guild?.members?.fetch && interaction.user?.id) {
+    member = await interaction.guild.members.fetch(interaction.user.id).catch(() => member);
+  }
+  const voiceChannel = member?.voice?.channel;
+  if (!voiceChannel) return interaction.editReply('Entre em um canal de voz antes de pedir uma música.');
+
+  let botMember = interaction.guild?.members?.me;
+  if (!botMember && interaction.guild?.members?.fetch && interaction.client?.user?.id) {
+    botMember = await interaction.guild.members.fetch(interaction.client.user.id).catch(() => null);
+  }
+  const permissions = botMember ? voiceChannel.permissionsFor(botMember) : null;
+  if (!permissions?.has(['Connect', 'Speak'])) {
+    return interaction.editReply('Preciso das permissões **Conectar** e **Falar** nesse canal.');
   }
 
-  if (!queue) return interaction.reply({ content: 'Não há música tocando neste servidor.', ephemeral: true });
-  if (interaction.commandName === 'fila') {
-    const current = queue.player.state.resource?.metadata;
-    const upcoming = queue.tracks.slice(0, 10).map((track, index) => `**${index + 1}.** ${track.title} (${formatDuration(track.duration)})`);
-    const embed = new EmbedBuilder().setColor(0x8b5cf6).setTitle('Fila de musicas')
-      .setDescription(`${current ? `**Tocando:** ${current.title}\n\n` : ''}${upcoming.join('\n') || 'Sem músicas aguardando.'}`);
-    return interaction.reply({ embeds: [embed], ephemeral: true });
+  const query = interaction.options.getString('busca', true);
+  let track;
+  try {
+    // Timeout de segurança além dos internos da busca (20s).
+    track = await withTimeout(resolve(query), 25_000, 'A busca da música');
+    if (!track) return interaction.editReply('Não encontrei essa música. Tente outro nome ou um link do YouTube.');
+  } catch (error) {
+    console.error('Falha ao buscar musica:', error);
+    const known = /^(Informe|Playlist ainda|Só consigo)/.test(error.message);
+    return interaction.editReply(known ? error.message : friendlyMusicError(error));
   }
-  if (interaction.commandName === 'pular') {
-    if (!queue.player.state.resource) return interaction.reply({ content: 'Não há música tocando agora.', ephemeral: true });
-    queue.player.stop();
-    return interaction.reply('⏭️ Musica pulada.');
+
+  const queue = queueMap.get(guildId) ?? makeQueue(interaction.guild, voiceChannel, interaction.channel);
+  if (queue.connection.joinConfig.channelId !== voiceChannel.id) {
+    return interaction.editReply('A música já está tocando em outro canal de voz deste servidor.');
   }
-  if (interaction.commandName === 'pausar') {
-    if (!queue.player.pause()) return interaction.reply({ content: 'Não há música tocando para pausar.', ephemeral: true });
-    return interaction.reply('⏸️ Música pausada.');
+  queue.textChannel = interaction.channel;
+  queue.tracks.push(track);
+  if (queue.player.state.status === AudioPlayerStatus.Idle) {
+    await interaction.editReply(`Adicionada: **${track.title}** (${formatDuration(track.duration)}).`);
+    void startNext(guildId);
+  } else {
+    await interaction.editReply(`Adicionada à fila: **${track.title}** (${formatDuration(track.duration)}). Posição: ${queue.tracks.length}.`);
   }
-  if (interaction.commandName === 'retomar') {
-    if (!queue.player.unpause()) return interaction.reply({ content: 'A música não está pausada.', ephemeral: true });
-    return interaction.reply('▶️ Música retomada.');
-  }
-  if (interaction.commandName === 'parar') {
-    queue.tracks.length = 0;
-    queue.player.stop(true);
-    queue.connection.destroy();
-    queues.delete(guildId);
-    return interaction.reply('⏹️ Música parada e fila limpa.');
+}
+
+async function execute(interaction, deps = {}) {
+  // Primeira ação: deferir, antes de qualquer checagem.
+  if (!(await deferImmediately(interaction))) return;
+  try {
+    if (interaction.commandName === 'play') return await executePlay(interaction, deps);
+
+    const guildId = interaction.guildId;
+    const queue = (deps.queues ?? queues).get(guildId);
+    if (!queue) return await interaction.editReply('Não há música tocando neste servidor.');
+    if (interaction.commandName === 'fila') {
+      const current = queue.player.state.resource?.metadata;
+      const upcoming = queue.tracks.slice(0, 10).map((track, index) => `**${index + 1}.** ${track.title} (${formatDuration(track.duration)})`);
+      const embed = new EmbedBuilder().setColor(0x8b5cf6).setTitle('Fila de musicas')
+        .setDescription(`${current ? `**Tocando:** ${current.title}\n\n` : ''}${upcoming.join('\n') || 'Sem músicas aguardando.'}`);
+      return await interaction.editReply({ embeds: [embed] });
+    }
+    if (interaction.commandName === 'pular') {
+      if (!queue.player.state.resource) return await interaction.editReply('Não há música tocando agora.');
+      queue.player.stop();
+      return await interaction.editReply('⏭️ Musica pulada.');
+    }
+    if (interaction.commandName === 'pausar') {
+      if (!queue.player.pause()) return await interaction.editReply('Não há música tocando para pausar.');
+      return await interaction.editReply('⏸️ Música pausada.');
+    }
+    if (interaction.commandName === 'retomar') {
+      if (!queue.player.unpause()) return await interaction.editReply('A música não está pausada.');
+      return await interaction.editReply('▶️ Música retomada.');
+    }
+    if (interaction.commandName === 'parar') {
+      queue.tracks.length = 0;
+      queue.player.stop(true);
+      queue.connection.destroy();
+      (deps.queues ?? queues).delete(guildId);
+      return await interaction.editReply('⏹️ Música parada e fila limpa.');
+    }
+    return await interaction.editReply('Comando de música não reconhecido.');
+  } catch (error) {
+    console.error(`Erro no comando de música /${interaction.commandName}:`, error);
+    await interaction.editReply('Ocorreu um erro ao executar este comando. Tente novamente em alguns segundos.')
+      .catch(() => interaction.followUp({ content: 'Ocorreu um erro ao executar este comando. Tente novamente em alguns segundos.', ephemeral: true }).catch(() => {}));
   }
 }
 
@@ -191,4 +235,4 @@ function formatDuration(seconds) {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
 
-module.exports = { execute, _internals: { classifyQuery, formatDuration, friendlyMusicError, resolveTrack } };
+module.exports = { execute, _internals: { classifyQuery, executePlay, formatDuration, friendlyMusicError, resolveTrack } };

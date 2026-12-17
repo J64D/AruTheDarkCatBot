@@ -29,6 +29,8 @@ client.once(Events.ClientReady, readyClient => {
 
 client.on(Events.InteractionCreate, async interaction => {
   if (!interaction.isChatInputCommand()) return;
+  const latencyMs = Date.now() - interaction.createdTimestamp;
+  console.log(`[interação] /${interaction.commandName} guild=${interaction.guildId} canal=${interaction.channelId} latência=${latencyMs}ms em ${new Date().toISOString()}`);
   try {
     await execute(interaction, music);
   } catch (error) {
