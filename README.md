@@ -34,7 +34,7 @@ Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de co
 | --- | --- |
 | Runtime | Node.js 20.18+ |
 | Biblioteca Discord | discord.js v14 |
-| Voz e música | @discordjs/voice + play-dl |
+| Voz e música | @discordjs/voice + yt-dlp (youtube-dl-exec) |
 | Configuração | dotenv |
 | Hospedagem | Render (Web Service) |
 
@@ -116,7 +116,7 @@ Se algo disso faltar, o Aru registra o motivo no log e continua funcionando norm
 
 Use `/seguranca` para configurar bloqueio de links, filtro de palavras, antispam e alertas de entradas em massa. A proteção contra spam aplica timeout de 1 minuto após seis mensagens em sete segundos. O Discord não permite apagar mensagens em lote com mais de 14 dias.
 
-O comando `/planos` apresenta ideias de expansão; cobrança Premium e licenças White-label ainda não estão integradas. O comando `/play` aceita uma busca ou link de vídeo do YouTube; fontes externas podem mudar de disponibilidade. O bot precisa ficar acima dos cargos que administra na hierarquia do servidor.
+O comando `/planos` apresenta ideias de expansão; cobrança Premium e licenças White-label ainda não estão integradas. O comando `/play` aceita uma busca ou link de vídeo do YouTube (busca e áudio via yt-dlp); o YouTube pode limitar requisições de IPs de datacenter (HTTP 429) — nesse caso o bot avisa no canal e sai da voz, sem cair. O bot precisa ficar acima dos cargos que administra na hierarquia do servidor.
 
 ## 🤝 Contribuindo
 
