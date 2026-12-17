@@ -1,5 +1,5 @@
 const { EmbedBuilder } = require('discord.js');
-const play = require('play-dl');
+const youtubedl = require('youtube-dl-exec');
 const {
   AudioPlayerStatus,
   createAudioPlayer,
@@ -7,6 +7,7 @@ const {
   entersState,
   joinVoiceChannel,
   NoSubscriberBehavior,
+  StreamType,
   VoiceConnectionStatus,
 } = require('@discordjs/voice');
 
@@ -14,27 +15,43 @@ const queues = new Map();
 
 // Classifica a entrada do /play: link de vídeo do YouTube, playlist,
 // link de outro site ou busca por nome.
-function classifyQuery(query, ytValidate = play.yt_validate) {
+function classifyQuery(query) {
   const text = String(query ?? '').trim();
   if (!text) return { kind: 'empty' };
-  const valid = ytValidate(text);
-  if (valid === 'video') return { kind: 'youtube-video', url: text };
-  if (valid === 'playlist') return { kind: 'youtube-playlist', url: text };
-  if (/^https?:\/\//i.test(text)) return { kind: 'other-url', url: text };
+  if (/^https?:\/\//i.test(text)) {
+    let url;
+    try {
+      url = new URL(text);
+    } catch {
+      return { kind: 'other-url', url: text };
+    }
+    const host = url.hostname.replace(/^(www\.|m\.|music\.)/, '');
+    const isYoutube = host === 'youtube.com' || host === 'youtu.be' || host === 'youtube-nocookie.com';
+    if (!isYoutube) return { kind: 'other-url', url: text };
+    const videoId = host === 'youtu.be'
+      ? url.pathname.split('/').filter(Boolean)[0]
+      : url.searchParams.get('v')
+        || url.pathname.match(/^\/(?:shorts|live|embed)\/([^/?#]+)/)?.[1];
+    if (videoId) return { kind: 'youtube-video', url: text };
+    if (url.pathname === '/playlist' || url.searchParams.has('list')) {
+      return { kind: 'youtube-playlist', url: text };
+    }
+    return { kind: 'other-url', url: text };
+  }
   return { kind: 'search', query: text };
 }
 
-// Traduz falhas comuns do YouTube/play-dl para uma mensagem clara em pt-BR.
+// Traduz falhas comuns do YouTube/yt-dlp para uma mensagem clara em pt-BR.
 function friendlyMusicError(error) {
-  const message = String(error?.message ?? error ?? '').toLocaleLowerCase('en-US');
-  if (/age|sign in to confirm your age|18\+/.test(message)) {
+  const message = `${error?.message ?? error ?? ''} ${error?.stderr ?? ''}`.toLocaleLowerCase('en-US');
+  if (/age|sign in to confirm your age|18\+|confirm your age/.test(message)) {
     return 'Esse vídeo tem restrição de idade e o YouTube não libera o áudio para o bot. Tente outra versão da música.';
   }
-  if (/private|unavailable|removed|deleted|not available|blocked in your country|copyright/.test(message)) {
+  if (/private|unavailable|removed|deleted|not available|blocked in your country|copyright|video unavailable/.test(message)) {
     return 'Esse vídeo está indisponível (privado, removido ou bloqueado na região). Tente outro link ou busque pelo nome.';
   }
-  if (/sign in|not a bot|captcha|403|429|too many requests/.test(message)) {
-    return 'O YouTube bloqueou temporariamente o acesso do bot a esse vídeo. Tente de novo em alguns minutos ou use outro link.';
+  if (/sign in|not a bot|captcha|403|429|too many requests|http error 429/.test(message)) {
+    return 'O YouTube bloqueou temporariamente o acesso do bot (limite de requisições). Tente de novo em alguns minutos ou use outro link.';
   }
   if (/live|premiere/.test(message)) {
     return 'Esse conteúdo é uma live/estreia e não consigo tocar. Tente um vídeo comum.';
@@ -42,16 +59,46 @@ function friendlyMusicError(error) {
   return 'Não consegui buscar/tocar essa música. Confira o nome ou o link do YouTube e tente novamente.';
 }
 
+// Promise.race com rejeição tardia tratada: se o timeout vencer, a promise
+// original ainda pode rejeitar depois — sem um catch nela, isso vira
+// unhandledRejection e derruba o processo no Node moderno.
 function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} demorou demais`)), ms).unref?.()),
-  ]);
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} demorou demais`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([guarded, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Busca metadados com yt-dlp (binário baixado no npm install pelo
+// youtube-dl-exec). --flat-playlist evita extrair formatos: rápido e leve.
+async function runYtDlpJson(target) {
+  const subprocess = youtubedl.exec(target, {
+    dumpSingleJson: true,
+    flatPlaylist: true,
+    noPlaylist: true,
+    noWarnings: true,
+    skipDownload: true,
+    socketTimeout: 10,
+    retries: 1,
+    extractorRetries: 1,
+  });
+  subprocess.catch(() => {});
+  try {
+    const { stdout } = await withTimeout(subprocess, 30_000, 'A consulta ao YouTube');
+    return JSON.parse(stdout);
+  } catch (error) {
+    try { subprocess.kill('SIGKILL'); } catch { /* já encerrou */ }
+    throw error;
+  }
 }
 
 // Resolve nome ou link do YouTube para { title, url, duration }.
-async function resolveTrack(query, playLib = play) {
-  const classified = classifyQuery(query, playLib.yt_validate);
+async function resolveTrack(query, runner = runYtDlpJson) {
+  const classified = classifyQuery(query);
   if (classified.kind === 'empty') throw new Error('Informe o nome da música ou um link do YouTube.');
   if (classified.kind === 'youtube-playlist') {
     throw new Error('Playlist ainda não é suportada: mande o link de um vídeo específico ou o nome da música.');
@@ -59,35 +106,139 @@ async function resolveTrack(query, playLib = play) {
   if (classified.kind === 'other-url') {
     throw new Error('Só consigo tocar do YouTube: mande um link do YouTube ou o nome da música.');
   }
-  if (classified.kind === 'youtube-video') {
-    const info = await withTimeout(playLib.video_basic_info(classified.url), 20_000, 'A consulta ao YouTube');
-    const details = info.video_details;
-    return { title: details.title, url: details.url, duration: details.durationInSec };
-  }
-  const results = await withTimeout(playLib.search(classified.query, { limit: 1 }), 20_000, 'A busca no YouTube');
-  if (!results.length) return null;
-  return { title: results[0].title, url: results[0].url, duration: results[0].durationInSec };
+  const target = classified.kind === 'search' ? `ytsearch1:${classified.query}` : classified.url;
+  const info = await runner(target);
+  const entry = Array.isArray(info?.entries) ? info.entries[0] : info;
+  if (!entry) return null;
+  const url = entry.webpage_url || entry.url || classified.url;
+  if (!url) return null;
+  return {
+    title: entry.title || 'Sem título',
+    url,
+    duration: entry.duration,
+  };
 }
 
-async function playNext(guildId) {
-  const queue = queues.get(guildId);
-  if (!queue) return;
-  const track = queue.tracks.shift();
-  if (!track) {
-    queue.textChannel.send('Fila finalizada. Saindo do canal de voz.').catch(() => {});
-    queue.connection.destroy();
-    queues.delete(guildId);
-    return;
-  }
+// Stream de áudio via yt-dlp em pipe (stdout). O @discordjs/voice transcodifica
+// com ffmpeg (ffmpeg-static). Erros do processo são capturados e nunca viram
+// unhandledRejection: a promise do execa ganha catch e o stderr é guardado.
+function createAudioStream(track) {
+  const subprocess = youtubedl.exec(track.url, {
+    format: 'bestaudio/best',
+    output: '-',
+    noPlaylist: true,
+    noWarnings: true,
+    socketTimeout: 15,
+    retries: 2,
+    fragmentRetries: 2,
+  });
+  subprocess.catch(() => {});
+  let stderrTail = '';
+  subprocess.stderr?.on('data', chunk => {
+    stderrTail = `${stderrTail}${chunk}`.slice(-2000);
+  });
+  return {
+    stream: subprocess.stdout,
+    process: subprocess,
+    getStderr: () => stderrTail,
+  };
+}
+
+// Espera os primeiros bytes do áudio. Se o yt-dlp falhar antes (ex.: 429),
+// rejeita com o stderr pra mensagem amigável — sem anunciar "tocando".
+function waitForFirstBytes(audio, ms = 30_000) {
+  const { stream, process: subprocess, getStderr } = audio;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try { subprocess?.kill('SIGKILL'); } catch { /* já encerrou */ }
+      reject(new Error('O carregamento do áudio demorou demais'));
+    }, ms);
+    timer.unref?.();
+    const onReadable = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onError = error => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onExit = code => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const detail = getStderr?.().trim();
+      reject(new Error(detail || `yt-dlp encerrou com código ${code} sem enviar áudio`));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      stream.removeListener('readable', onReadable);
+      stream.removeListener('error', onError);
+      subprocess?.removeListener?.('exit', onExit);
+    };
+    stream.once('readable', onReadable);
+    stream.once('error', onError);
+    subprocess?.once?.('exit', onExit);
+  });
+}
+
+function killCurrentProcess(queue) {
+  try { queue.currentProcess?.kill('SIGKILL'); } catch { /* já encerrou */ }
+  queue.currentProcess = null;
+}
+
+function leaveVoice(guildId, queue, queueMap = queues) {
+  killCurrentProcess(queue);
+  try { queue.connection.destroy(); } catch { /* conexão já destruída */ }
+  queueMap.delete(guildId);
+}
+
+async function playNext(guildId, deps = {}) {
+  const queueMap = deps.queues ?? queues;
+  const queue = queueMap.get(guildId);
+  if (!queue || queue.starting) return;
+  queue.starting = true;
   try {
-    const stream = await withTimeout(play.stream(track.url), 30_000, 'O carregamento do áudio');
-    const resource = createAudioResource(stream.stream, { inputType: stream.type, metadata: track });
-    queue.player.play(resource);
-    queue.textChannel.send(`🎶 Tocando agora: **${track.title}**`).catch(() => {});
+    const track = queue.tracks.shift();
+    if (!track) {
+      queue.textChannel.send('Fila finalizada. Saindo do canal de voz.').catch(() => {});
+      leaveVoice(guildId, queue, queueMap);
+      return;
+    }
+    try {
+      const audio = (deps.createStream ?? createAudioStream)(track);
+      queue.currentProcess = audio.process ?? null;
+      await waitForFirstBytes(audio);
+      const resource = deps.createResource
+        ? deps.createResource(audio.stream, track)
+        : createAudioResource(audio.stream, { inputType: StreamType.Arbitrary, metadata: track });
+      queue.player.play(resource);
+      queue.textChannel.send(`🎶 Tocando agora: **${track.title}**`).catch(() => {});
+    } catch (error) {
+      console.error('Falha ao reproduzir faixa:', error);
+      killCurrentProcess(queue);
+      if (queue.tracks.length) {
+        queue.textChannel.send(`Não consegui reproduzir **${track.title}**. ${friendlyMusicError(error)} Pulando para a próxima.`).catch(() => {});
+        queue.starting = false;
+        await playNext(guildId, deps);
+      } else {
+        queue.textChannel.send(`Não consegui reproduzir **${track.title}**. ${friendlyMusicError(error)} Saindo do canal de voz.`).catch(() => {});
+        leaveVoice(guildId, queue, queueMap);
+      }
+    }
   } catch (error) {
-    console.error('Falha ao reproduzir faixa:', error);
-    queue.textChannel.send(`Não consegui reproduzir **${track.title}**. ${friendlyMusicError(error)} Pulando para a próxima.`).catch(() => {});
-    void playNext(guildId);
+    // Blindagem final: erro de música nunca derruba o processo.
+    console.error('Erro inesperado ao avançar a fila de música:', error);
+    try { leaveVoice(guildId, queue, queueMap); } catch { /* nada a fazer */ }
+  } finally {
+    queue.starting = false;
   }
 }
 
@@ -99,7 +250,7 @@ function createQueue(guild, voiceChannel, textChannel) {
     adapterCreator: guild.voiceAdapterCreator,
     selfDeaf: true,
   });
-  const queue = { player, connection, tracks: [], textChannel };
+  const queue = { player, connection, tracks: [], textChannel, currentProcess: null, starting: false };
   connection.subscribe(player);
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
     try {
@@ -108,14 +259,19 @@ function createQueue(guild, voiceChannel, textChannel) {
         entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
       ]);
     } catch {
-      connection.destroy();
-      queues.delete(guild.id);
+      leaveVoice(guild.id, queue);
     }
   });
-  player.on(AudioPlayerStatus.Idle, () => void playNext(guild.id));
+  connection.on('error', error => console.error('Erro na conexão de voz:', error));
+  player.on(AudioPlayerStatus.Idle, () => {
+    killCurrentProcess(queue);
+    void playNext(guild.id).catch(error => console.error('Erro ao avançar a fila:', error));
+  });
   player.on('error', error => {
+    // O player emite Idle logo após o erro; quem avança a fila é o Idle,
+    // pra não pular duas faixas.
     console.error('Erro no player de musica:', error);
-    void playNext(guild.id);
+    killCurrentProcess(queue);
   });
   queues.set(guild.id, queue);
   return queue;
@@ -163,8 +319,8 @@ async function executePlay(interaction, deps = {}) {
   const query = interaction.options.getString('busca', true);
   let track;
   try {
-    // Timeout de segurança além dos internos da busca (20s).
-    track = await withTimeout(resolve(query), 25_000, 'A busca da música');
+    // Timeout de segurança além dos internos da busca (30s).
+    track = await withTimeout(resolve(query), 35_000, 'A busca da música');
     if (!track) return interaction.editReply('Não encontrei essa música. Tente outro nome ou um link do YouTube.');
   } catch (error) {
     console.error('Falha ao buscar musica:', error);
@@ -178,9 +334,9 @@ async function executePlay(interaction, deps = {}) {
   }
   queue.textChannel = interaction.channel;
   queue.tracks.push(track);
-  if (queue.player.state.status === AudioPlayerStatus.Idle) {
+  if (queue.player.state.status === AudioPlayerStatus.Idle && !queue.starting) {
     await interaction.editReply(`Adicionada: **${track.title}** (${formatDuration(track.duration)}).`);
-    void startNext(guildId);
+    void Promise.resolve(startNext(guildId)).catch(error => console.error('Erro ao iniciar reprodução:', error));
   } else {
     await interaction.editReply(`Adicionada à fila: **${track.title}** (${formatDuration(track.duration)}). Posição: ${queue.tracks.length}.`);
   }
@@ -193,7 +349,8 @@ async function execute(interaction, deps = {}) {
     if (interaction.commandName === 'play') return await executePlay(interaction, deps);
 
     const guildId = interaction.guildId;
-    const queue = (deps.queues ?? queues).get(guildId);
+    const queueMap = deps.queues ?? queues;
+    const queue = queueMap.get(guildId);
     if (!queue) return await interaction.editReply('Não há música tocando neste servidor.');
     if (interaction.commandName === 'fila') {
       const current = queue.player.state.resource?.metadata;
@@ -204,6 +361,7 @@ async function execute(interaction, deps = {}) {
     }
     if (interaction.commandName === 'pular') {
       if (!queue.player.state.resource) return await interaction.editReply('Não há música tocando agora.');
+      killCurrentProcess(queue);
       queue.player.stop();
       return await interaction.editReply('⏭️ Musica pulada.');
     }
@@ -217,9 +375,9 @@ async function execute(interaction, deps = {}) {
     }
     if (interaction.commandName === 'parar') {
       queue.tracks.length = 0;
+      killCurrentProcess(queue);
       queue.player.stop(true);
-      queue.connection.destroy();
-      (deps.queues ?? queues).delete(guildId);
+      leaveVoice(guildId, queue, queueMap);
       return await interaction.editReply('⏹️ Música parada e fila limpa.');
     }
     return await interaction.editReply('Comando de música não reconhecido.');
@@ -235,4 +393,16 @@ function formatDuration(seconds) {
   return `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 }
 
-module.exports = { execute, _internals: { classifyQuery, executePlay, formatDuration, friendlyMusicError, resolveTrack } };
+module.exports = {
+  execute,
+  _internals: {
+    classifyQuery,
+    executePlay,
+    formatDuration,
+    friendlyMusicError,
+    playNext,
+    resolveTrack,
+    waitForFirstBytes,
+    withTimeout,
+  },
+};
