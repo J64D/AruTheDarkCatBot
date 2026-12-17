@@ -252,3 +252,32 @@ test('script de download escolhe o asset standalone certo por plataforma', () =>
   assert.equal(expectedHash(sums, 'yt-dlp_linux'), 'a'.repeat(64));
   assert.equal(expectedHash(sums, 'yt-dlp_macos'), null);
 });
+
+// --- Voz sem som/desconectando: criptografia, Ready e timeout ---
+test('biblioteca de criptografia de voz presente (libsodium-wrappers)', () => {
+  const { generateDependencyReport } = require('@discordjs/voice');
+  assert.match(generateDependencyReport(), /libsodium-wrappers: \d/);
+});
+
+test('playNext com timeout de conexão de voz avisa no canal e limpa a fila', async () => {
+  const track = { title: 'Música Z', url: 'https://youtube.com/watch?v=3', duration: 100 };
+  const { queue, sent } = mockQueue([track, { title: 'Outra', url: 'x', duration: 1 }]);
+  queue.guildId = 'guild-1';
+  queue.connection.state = { status: 'connecting' };
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    entersState: async () => { throw new Error('timeout'); },
+    createStream: () => { throw new Error('não deveria buscar áudio sem conexão pronta'); },
+  });
+  assert.equal(queue.connection.destroyed, true);
+  assert.equal(queues.has('guild-1'), false);
+  assert.equal(queue.tracks.length, 0);
+  assert.match(sent[0], /Não consegui conectar no canal de voz a tempo/);
+});
+
+test('waitForVoiceReady resolve de imediato se já estiver Ready', async () => {
+  const { waitForVoiceReady } = _internals;
+  const queue = { guildId: 'g', connection: { state: { status: 'ready' } } };
+  assert.equal(await waitForVoiceReady(queue, async () => { throw new Error('não deveria esperar'); }), true);
+});
