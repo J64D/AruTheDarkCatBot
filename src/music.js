@@ -15,6 +15,32 @@ const {
 
 const queues = new Map();
 
+// Clientes do player do YouTube tentados em ordem na extração. O cliente
+// padrão toma bloqueio anti-bot ("Failed to extract any player response",
+// sign-in, 429) a partir de IP de datacenter (Render); clientes alternativos
+// costumam passar sem PO token/cookies. null = padrão do yt-dlp, por último.
+// Ordem por teste real (17/12/2026): tv_embedded entregou áudio (formato 251)
+// enquanto android_vr tomou 403 no download e ios não ofereceu formato.
+const YOUTUBE_PLAYER_CLIENTS = ['tv_embedded', 'android_vr', 'ios', 'tv', 'web_safari', 'mweb', null];
+
+function playerClientArgs(client) {
+  return client ? ['--extractor-args', `youtube:player_client=${client}`] : [];
+}
+
+function clientLabel(client) {
+  return client ?? 'default';
+}
+
+// Falhas que outro cliente pode contornar (anti-bot/extração). Vídeo
+// privado/removido/idade não adianta trocar de cliente.
+function isFallbackWorthyError(error) {
+  const message = `${error?.message ?? error ?? ''} ${error?.stderr ?? ''}`.toLocaleLowerCase('en-US');
+  if (/private|unavailable|removed|deleted|not available|blocked in your country|copyright|video unavailable|confirm your age|age-restricted/.test(message)) {
+    return false;
+  }
+  return true;
+}
+
 // Classifica a entrada do /play: link de vídeo do YouTube, playlist,
 // link de outro site ou busca por nome.
 function classifyQuery(query) {
@@ -52,8 +78,8 @@ function friendlyMusicError(error) {
   if (/private|unavailable|removed|deleted|not available|blocked in your country|copyright|video unavailable/.test(message)) {
     return 'Esse vídeo está indisponível (privado, removido ou bloqueado na região). Tente outro link ou busque pelo nome.';
   }
-  if (/sign in|not a bot|captcha|403|429|too many requests|http error 429/.test(message)) {
-    return 'O YouTube bloqueou temporariamente o acesso do bot (limite de requisições). Tente de novo em alguns minutos ou use outro link.';
+  if (/sign in|not a bot|captcha|403|429|too many requests|http error 429|failed to extract|player response|po token|proof of origin/.test(message)) {
+    return 'O YouTube bloqueou temporariamente o acesso do bot (proteção anti-bot/limite de requisições do servidor). Tente de novo em alguns minutos ou use outro link.';
   }
   if (/live|premiere/.test(message)) {
     return 'Esse conteúdo é uma live/estreia e não consigo tocar. Tente um vídeo comum.';
@@ -94,7 +120,7 @@ function spawnYtDlp(args, spawnFn = spawn) {
 
 // Busca metadados com yt-dlp. --flat-playlist evita extrair formatos:
 // rápido e leve. Rejeita com o stderr anexado pra mensagem amigável.
-function runYtDlpJson(target, spawnFn = spawn) {
+function runYtDlpJson(target, spawnFn = spawn, client = null) {
   const args = [
     '--dump-single-json',
     '--flat-playlist',
@@ -104,6 +130,7 @@ function runYtDlpJson(target, spawnFn = spawn) {
     '--socket-timeout', '10',
     '--retries', '1',
     '--extractor-retries', '1',
+    ...playerClientArgs(client),
     '--', target,
   ];
   return new Promise((resolve, reject) => {
@@ -150,7 +177,7 @@ function runYtDlpJson(target, spawnFn = spawn) {
 }
 
 // Resolve nome ou link do YouTube para { title, url, duration }.
-async function resolveTrack(query, runner = runYtDlpJson) {
+async function resolveTrack(query, runner = (target, client) => runYtDlpJson(target, spawn, client)) {
   const classified = classifyQuery(query);
   if (classified.kind === 'empty') throw new Error('Informe o nome da música ou um link do YouTube.');
   if (classified.kind === 'youtube-playlist') {
@@ -160,7 +187,25 @@ async function resolveTrack(query, runner = runYtDlpJson) {
     throw new Error('Só consigo tocar do YouTube: mande um link do YouTube ou o nome da música.');
   }
   const target = classified.kind === 'search' ? `ytsearch1:${classified.query}` : classified.url;
-  const info = await runner(target);
+  // Busca flat costuma passar no primeiro cliente; link direto extrai o
+  // player e pode tomar anti-bot — aí tenta os próximos clientes.
+  let info;
+  let lastError;
+  for (const client of YOUTUBE_PLAYER_CLIENTS) {
+    try {
+      info = await runner(target, client);
+      if (client !== YOUTUBE_PLAYER_CLIENTS[0]) {
+        console.log(`[música] resolução funcionou com cliente ${clientLabel(client)}`);
+      }
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      console.error(`[música] resolução falhou com cliente ${clientLabel(client)}: ${String(error?.message ?? error).slice(0, 300)}`);
+      if (!isFallbackWorthyError(error)) throw error;
+    }
+  }
+  if (lastError) throw lastError;
   const entry = Array.isArray(info?.entries) ? info.entries[0] : info;
   if (!entry) return null;
   const url = entry.webpage_url || entry.url || classified.url;
@@ -175,15 +220,16 @@ async function resolveTrack(query, runner = runYtDlpJson) {
 // Stream de áudio via yt-dlp em pipe (stdout). O @discordjs/voice transcodifica
 // com ffmpeg (ffmpeg-static). Erros do processo são capturados e nunca viram
 // exceção não tratada: o stderr é guardado pra mensagem amigável.
-function createAudioStream(track, spawnFn = spawn) {
+function createAudioStream(track, spawnFn = spawn, client = null) {
   const subprocess = spawnYtDlp([
     '-f', 'bestaudio/best',
     '-o', '-',
     '--no-playlist',
     '--no-warnings',
     '--socket-timeout', '15',
-    '--retries', '2',
+    '--retries', '1',
     '--fragment-retries', '2',
+    ...playerClientArgs(client),
     '--', track.url,
   ], spawnFn);
   // Falha de spawn é tratada por waitForFirstBytes via 'exit'/'error';
@@ -221,9 +267,21 @@ function waitForFirstBytes(audio, ms = 30_000) {
     timer.unref?.();
     const onReadable = () => {
       if (settled) return;
-      settled = true;
-      cleanup();
-      resolve();
+      // 'readable' também dispara no EOF: só conta se houver byte de verdade.
+      let chunk = null;
+      try { chunk = stream.read(1); } catch { chunk = null; }
+      if (chunk && chunk.length) {
+        try { stream.unshift(chunk); } catch { /* segue sem o byte */ }
+        settled = true;
+        cleanup();
+        resolve();
+        return;
+      }
+      if (stream.readableEnded) {
+        onExit(null);
+        return;
+      }
+      stream.once('readable', onReadable);
     };
     const onError = error => {
       if (settled) return;
@@ -242,15 +300,53 @@ function waitForFirstBytes(audio, ms = 30_000) {
       clearTimeout(timer);
       stream.removeListener('readable', onReadable);
       stream.removeListener('error', onError);
+      stream.removeListener('end', onEnd);
       subprocess?.removeListener?.('exit', onExit);
       subprocess?.removeListener?.('error', onError);
     };
+    // EOF sem nenhum byte: falha da tentativa, cai pro próximo cliente.
+    const onEnd = () => onExit(null);
     stream.once('readable', onReadable);
+    stream.once('end', onEnd);
     stream.once('error', onError);
     subprocess?.once?.('exit', onExit);
     // Spawn que falha (binário ausente) emite 'error' e pode não emitir 'exit'.
     subprocess?.once?.('error', onError);
   });
+}
+
+// Tenta abrir o stream com cada cliente do player em ordem. Só retorna
+// quando bytes reais de áudio chegam; falha antes disso (anti-bot, 429,
+// 403, exit != 0 com 0 bytes) cai pro próximo cliente. Se todos falharem,
+// rejeita com o último erro (stderr anexado) pra mensagem amigável.
+async function openAudioStreamWithFallback(track, deps = {}) {
+  const clients = deps.clients ?? YOUTUBE_PLAYER_CLIENTS;
+  const createStream = deps.createStream ?? ((t, client) => createAudioStream(t, spawn, client));
+  const waitBytes = deps.waitForFirstBytes ?? waitForFirstBytes;
+  const timeoutMs = deps.firstBytesTimeoutMs ?? 25_000;
+  let lastError;
+  for (const client of clients) {
+    const label = clientLabel(client);
+    console.log(`[música] tentando extrair áudio com cliente ${label}: ${track.title}`);
+    let audio;
+    try {
+      audio = createStream(track, client);
+      deps.onProcess?.(audio?.process ?? null);
+      await waitBytes(audio, timeoutMs);
+      console.log(`[música] extração funcionou com cliente ${label}: ${track.title}`);
+      return { ...audio, client };
+    } catch (error) {
+      lastError = error;
+      const detail = String(error?.stderr || error?.message || error).trim().slice(-300);
+      console.error(`[música] cliente ${label} falhou antes de entregar áudio: ${detail}`);
+      try { audio?.process?.kill('SIGKILL'); } catch { /* já encerrou */ }
+      try { audio?.stream?.destroy?.(); } catch { /* já destruído */ }
+      if (!isFallbackWorthyError(error)) throw error;
+    }
+  }
+  const error = lastError ?? new Error('Nenhum cliente do YouTube entregou áudio.');
+  console.error(`[música] todos os clientes falharam pra "${track.title}" (bloqueio anti-bot do YouTube ao servidor?)`);
+  throw error;
 }
 
 function killCurrentProcess(queue) {
@@ -305,10 +401,17 @@ async function playNext(guildId, deps = {}) {
     }
     try {
       logVoice(queue, `iniciando faixa: ${track.title}`);
-      const audio = (deps.createStream ?? createAudioStream)(track);
+      const audio = await openAudioStreamWithFallback(track, {
+        ...deps,
+        onProcess: subprocess => { queue.currentProcess = subprocess; },
+      });
       queue.currentProcess = audio.process ?? null;
-      await waitForFirstBytes(audio);
-      logVoice(queue, `primeiros bytes de áudio recebidos: ${track.title}`);
+      if (queueMap.get(guildId) !== queue) {
+        // /parar durante as tentativas: não toca numa fila já encerrada.
+        killCurrentProcess(queue);
+        return;
+      }
+      logVoice(queue, `primeiros bytes de áudio recebidos (cliente ${clientLabel(audio.client)}): ${track.title}`);
       const resource = deps.createResource
         ? deps.createResource(audio.stream, track)
         : createAudioResource(audio.stream, { inputType: StreamType.Arbitrary, metadata: track });
@@ -429,8 +532,9 @@ async function executePlay(interaction, deps = {}) {
   const query = interaction.options.getString('busca', true);
   let track;
   try {
-    // Timeout de segurança além dos internos da busca (30s).
-    track = await withTimeout(resolve(query), 35_000, 'A busca da música');
+    // Timeout de segurança além dos internos da busca; a resolução pode
+    // tentar mais de um cliente do player se tomar bloqueio anti-bot.
+    track = await withTimeout(resolve(query), 90_000, 'A busca da música');
     if (!track) return interaction.editReply('Não encontrei essa música. Tente outro nome ou um link do YouTube.');
   } catch (error) {
     console.error('Falha ao buscar musica:', error);
@@ -510,7 +614,11 @@ module.exports = {
     executePlay,
     formatDuration,
     friendlyMusicError,
+    isFallbackWorthyError,
+    openAudioStreamWithFallback,
+    playerClientArgs,
     playNext,
+    YOUTUBE_PLAYER_CLIENTS,
     resolveTrack,
     resolveYtDlpPath,
     waitForFirstBytes,
