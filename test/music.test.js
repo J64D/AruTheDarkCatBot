@@ -1,60 +1,52 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { Readable } = require('node:stream');
 const { _internals } = require('../src/music');
 const { commands } = require('../src/commands');
 
-const { classifyQuery, formatDuration, friendlyMusicError, resolveTrack } = _internals;
-
-const fakeValidate = text => {
-  if (text.includes('youtube.com/watch')) return 'video';
-  if (text.includes('list=')) return 'playlist';
-  return false;
-};
+const { classifyQuery, formatDuration, friendlyMusicError, playNext, resolveTrack, withTimeout } = _internals;
 
 test('classifyQuery distingue link de vídeo, playlist, outro site e busca', () => {
-  assert.equal(classifyQuery('https://www.youtube.com/watch?v=abc', fakeValidate).kind, 'youtube-video');
-  assert.equal(classifyQuery('https://www.youtube.com/playlist?list=xyz', fakeValidate).kind, 'youtube-playlist');
-  assert.equal(classifyQuery('https://open.spotify.com/track/abc', fakeValidate).kind, 'other-url');
-  assert.deepEqual(classifyQuery('  lofi hip hop  ', fakeValidate), { kind: 'search', query: 'lofi hip hop' });
-  assert.equal(classifyQuery('   ', fakeValidate).kind, 'empty');
+  assert.equal(classifyQuery('https://www.youtube.com/watch?v=abc').kind, 'youtube-video');
+  assert.equal(classifyQuery('https://youtu.be/abc123').kind, 'youtube-video');
+  assert.equal(classifyQuery('https://www.youtube.com/shorts/abc123').kind, 'youtube-video');
+  assert.equal(classifyQuery('https://music.youtube.com/watch?v=abc&list=xyz').kind, 'youtube-video');
+  assert.equal(classifyQuery('https://www.youtube.com/playlist?list=xyz').kind, 'youtube-playlist');
+  assert.equal(classifyQuery('https://open.spotify.com/track/abc').kind, 'other-url');
+  assert.deepEqual(classifyQuery('  lofi hip hop  '), { kind: 'search', query: 'lofi hip hop' });
+  assert.equal(classifyQuery('   ').kind, 'empty');
 });
 
-test('resolveTrack busca por nome e usa o primeiro resultado', async () => {
-  const fakePlay = {
-    yt_validate: fakeValidate,
-    search: async (query, options) => {
-      assert.equal(query, 'lofi');
-      assert.equal(options.limit, 1);
-      return [{ title: 'Lofi Mix', url: 'https://youtube.com/watch?v=1', durationInSec: 180 }];
-    },
-    video_basic_info: async () => { throw new Error('não deveria chamar'); },
+test('resolveTrack busca por nome via ytsearch1 e usa o primeiro resultado', async () => {
+  const runner = async target => {
+    assert.equal(target, 'ytsearch1:lofi');
+    return { entries: [{ title: 'Lofi Mix', url: 'https://youtube.com/watch?v=1', duration: 180 }] };
   };
-  assert.deepEqual(await resolveTrack('lofi', fakePlay), {
+  assert.deepEqual(await resolveTrack('lofi', runner), {
     title: 'Lofi Mix', url: 'https://youtube.com/watch?v=1', duration: 180,
   });
 });
 
 test('resolveTrack aceita link de vídeo e retorna null sem resultado', async () => {
-  const fakePlay = {
-    yt_validate: fakeValidate,
-    search: async () => [],
-    video_basic_info: async url => ({ video_details: { title: 'Vídeo', url, durationInSec: 60 } }),
-  };
-  const track = await resolveTrack('https://www.youtube.com/watch?v=abc', fakePlay);
+  const runner = async target => (target.startsWith('ytsearch1:')
+    ? { entries: [] }
+    : { title: 'Vídeo', webpage_url: target, duration: 60 });
+  const track = await resolveTrack('https://www.youtube.com/watch?v=abc', runner);
   assert.equal(track.title, 'Vídeo');
-  assert.equal(await resolveTrack('nada a ver xyz', fakePlay), null);
+  assert.equal(await resolveTrack('nada a ver xyz', runner), null);
 });
 
-test('resolveTrack rejeita playlist e link de outro site com mensagem clara', async () => {
-  const fakePlay = { yt_validate: fakeValidate, search: async () => [], video_basic_info: async () => ({}) };
-  await assert.rejects(resolveTrack('https://www.youtube.com/playlist?list=xyz', fakePlay), /Playlist ainda não/);
-  await assert.rejects(resolveTrack('https://open.spotify.com/track/abc', fakePlay), /Só consigo tocar do YouTube/);
+test('resolveTrack rejeita playlist e link de outro site sem chamar o yt-dlp', async () => {
+  const runner = async () => { throw new Error('não deveria chamar'); };
+  await assert.rejects(resolveTrack('https://www.youtube.com/playlist?list=xyz', runner), /Playlist ainda não/);
+  await assert.rejects(resolveTrack('https://open.spotify.com/track/abc', runner), /Só consigo tocar do YouTube/);
 });
 
-test('friendlyMusicError traduz idade, indisponível e bloqueio', () => {
+test('friendlyMusicError traduz idade, indisponível e bloqueio 429', () => {
   assert.match(friendlyMusicError(new Error('Sign in to confirm your age')), /restrição de idade/);
   assert.match(friendlyMusicError(new Error('Video unavailable')), /indisponível/);
-  assert.match(friendlyMusicError(new Error('Status code: 403')), /bloqueou temporariamente/);
+  assert.match(friendlyMusicError(new Error('ERROR: Got 429 from the request')), /bloqueou temporariamente/);
+  assert.match(friendlyMusicError(Object.assign(new Error('yt-dlp falhou'), { stderr: 'HTTP Error 429: Too Many Requests' })), /bloqueou temporariamente/);
   assert.match(friendlyMusicError(new Error('qualquer coisa')), /Não consegui/);
 });
 
@@ -146,4 +138,99 @@ test('/play não quebra se o defer falhar (interação expirada)', async () => {
   });
   await execute(interaction, { resolveTrack: async () => null });
   assert.deepEqual(calls, ['deferReply']);
+});
+
+// --- Crash/sem som: 429 e rejeição tardia não derrubam o processo ---
+
+test('/play com 429 na busca responde mensagem amigável sem quebrar', async () => {
+  const voiceChannel = { id: 'voz-1', permissionsFor: () => ({ has: () => true }) };
+  const { interaction, calls } = mockInteraction({
+    member: { voice: { channel: voiceChannel } },
+    guild: { id: 'guild-1', members: { me: { id: 'bot-1' }, fetch: async () => null } },
+  });
+  await execute(interaction, {
+    resolveTrack: async () => { throw new Error('Error: Got 429 from the request'); },
+    queues: new Map(),
+  });
+  assert.equal(calls[0], 'deferReply');
+  assert.match(calls[1][1], /bloqueou temporariamente/);
+});
+
+test('withTimeout não gera unhandledRejection quando a promise rejeita depois do timeout', async () => {
+  let unhandled = null;
+  const onUnhandled = reason => { unhandled = reason; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error('Got 429 from the request')), 30));
+    await assert.rejects(withTimeout(late, 5, 'A consulta'), /demorou demais/);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(unhandled, null);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+});
+
+function mockQueue(tracks) {
+  const sent = [];
+  const queue = {
+    tracks: [...tracks],
+    starting: false,
+    currentProcess: null,
+    textChannel: { send: async content => { sent.push(content); } },
+    connection: { joinConfig: { channelId: 'voz-1' }, destroyed: false, destroy() { this.destroyed = true; } },
+    player: {
+      state: { status: 'idle', resource: null },
+      played: null,
+      play(resource) { this.played = resource; },
+      stop() {},
+    },
+  };
+  return { queue, sent };
+}
+
+test('playNext com 429 no stream avisa no canal e sai da voz com fila vazia', async () => {
+  const track = { title: 'Música X', url: 'https://youtube.com/watch?v=1', duration: 100 };
+  const { queue, sent } = mockQueue([track]);
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    createStream: () => { throw new Error('ERROR: Got 429 from the request'); },
+  });
+  assert.equal(queue.connection.destroyed, true);
+  assert.equal(queues.has('guild-1'), false);
+  assert.match(sent[0], /Não consegui reproduzir/);
+  assert.match(sent[0], /bloqueou temporariamente/);
+  assert.match(sent[0], /Saindo do canal de voz/);
+});
+
+test('playNext pula pra próxima faixa quando uma falha e a fila tem outra', async () => {
+  const bad = { title: 'Ruim', url: 'https://youtube.com/watch?v=bad', duration: 10 };
+  const good = { title: 'Boa', url: 'https://youtube.com/watch?v=good', duration: 20 };
+  const { queue, sent } = mockQueue([bad, good]);
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    createStream: track => {
+      if (track === bad) throw new Error('HTTP Error 429: Too Many Requests');
+      return { stream: Readable.from([Buffer.from('audio')]), process: null, getStderr: () => '' };
+    },
+    createResource: (stream, track) => ({ stream, metadata: track }),
+  });
+  assert.equal(queue.player.played.metadata, good);
+  assert.equal(queue.connection.destroyed, false);
+  assert.match(sent[0], /Pulando para a próxima/);
+  assert.match(sent[1], /Tocando agora: \*\*Boa\*\*/);
+});
+
+test('playNext toca a faixa quando o stream entrega áudio', async () => {
+  const track = { title: 'Música Y', url: 'https://youtube.com/watch?v=2', duration: 100 };
+  const { queue, sent } = mockQueue([track]);
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    createStream: () => ({ stream: Readable.from([Buffer.from('audio')]), process: null, getStderr: () => '' }),
+    createResource: (stream, t) => ({ stream, metadata: t }),
+  });
+  assert.equal(queue.player.played.metadata, track);
+  assert.match(sent[0], /Tocando agora: \*\*Música Y\*\*/);
 });
