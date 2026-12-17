@@ -34,7 +34,7 @@ Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de co
 | --- | --- |
 | Runtime | Node.js 20.18+ |
 | Biblioteca Discord | discord.js v14 |
-| Voz e música | @discordjs/voice + yt-dlp (youtube-dl-exec) |
+| Voz e música | @discordjs/voice + yt-dlp standalone (baixado no postinstall, sem Python) |
 | Configuração | dotenv |
 | Hospedagem | Render (Web Service) |
 
