@@ -1,5 +1,3 @@
-[Português](README.md) | [English](README.en.md)
-
 <div align="center">
 
 # 🐈‍⬛ Aru — The Dark Cat
@@ -12,9 +10,8 @@ Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de co
 [![discord.js](https://img.shields.io/badge/discord.js-v14-5865F2?logo=discord&logoColor=white)](https://discord.js.org)
 [![Status](https://img.shields.io/badge/status-online-success)](https://aru-discord-bot.onrender.com)
 [![Licença](https://img.shields.io/badge/licen%C3%A7a-MIT-blue)](LICENSE)
-[![CI](https://github.com/J64D/AruTheDarkCatBot/actions/workflows/ci.yml/badge.svg)](https://github.com/J64D/AruTheDarkCatBot/actions/workflows/ci.yml)
 
-[**➕ Adicionar o Aru ao seu servidor**](https://discord.com/oauth2/authorize?client_id=481494740370718731&permissions=1099783334998&integration_type=0&scope=bot+applications.commands)
+[**➕ Adicionar o Aru ao seu servidor**](https://discord.com/oauth2/authorize?client_id=481494740370718731&permissions=1636654245910&integration_type=0&scope=bot+applications.commands)
 
 ![Painel de gerenciamento do Aru](assets/aru-painel.png)
 
@@ -25,9 +22,9 @@ Moderação, economia, RPG, companheiros, minijogos, música e ferramentas de co
 - **RPG e economia** — `/aventura`, `/saldo`, `/loja`, `/sonho`, `/sombras` e moeda configurável por servidor.
 - **Companheiros e social** — `/companheiro`, `/carinho`, `/brincar`, `/abraco` e sistema de reputação.
 - **Minijogos e progresso** — `/trivia`, `/sombra-ou-luz`, `/esconde-esconde`, `/conquistas` e experiência.
-- **Comunidade** — boas-vindas configuráveis, tickets privados, personalidade do Aru e modo Estúdio.
+- **Comunidade** — boas-vindas automáticas com cargo de entrada, tickets privados, personalidade do Aru e modo Estúdio.
 - **Moderação** — limpar chat, expulsar, banir, timeout, cargos e filtros configuráveis contra spam, links e palavras.
-- **Música e utilidades** — fila por servidor, informações, perfil, anúncios e comandos básicos.
+- **Música e utilidades** — `/play` com nome da música ou link do YouTube, fila por servidor (`/fila`, `/pular`, `/pausar`, `/retomar`, `/parar`), informações, perfil, anúncios e comandos básicos.
 
 > O progresso dos membros e as configurações dos servidores ficam em `data/community.json`. Faça backup desse arquivo se quiser preservar os dados.
 
@@ -82,6 +79,7 @@ AruTheDarkCatBot/
 │   ├── index.js            # Entrada do bot e keep-alive HTTP
 │   ├── commands.js         # Registro e roteamento dos comandos
 │   ├── community.js        # Economia, RPG, companheiros e comunidade
+│   ├── welcome.js          # Boas-vindas automáticas e cargo de entrada
 │   ├── music.js            # Fila e reprodução de música
 │   └── deploy-commands.js  # Publicação dos comandos slash
 ├── .env.example            # Modelo de variáveis de ambiente
@@ -99,6 +97,22 @@ AruTheDarkCatBot/
 | Moderação | `/limpar`, `/expulsar`, `/banir`, `/timeout`, `/untimeout`, `/cargo`, `/cargos` |
 | Música | `/play`, `/fila`, `/pular`, `/pausar`, `/retomar`, `/parar` |
 | Utilidades | `/ajuda`, `/ping`, `/servidor`, `/usuario`, `/avatar`, `/planos` |
+
+### 👋 Boas-vindas automáticas e cargo de entrada
+
+Quando um membro entra no servidor, o Aru automaticamente:
+
+1. **Entrega o cargo de entrada** — por padrão o cargo **Membro** (criado pelo bot se não existir). Para usar outro nome, defina `WELCOME_ROLE_NAME`.
+2. **Envia a mensagem de boas-vindas** mencionando o membro e convidando a se apresentar. O canal é escolhido nesta ordem: `WELCOME_CHANNEL_ID` → canal configurado com `/boasvindas` → canal de texto com nome contendo `boas-vindas`/`welcome` → canal do sistema do servidor.
+
+Requisitos para funcionar:
+
+- **Server Members Intent** ativado no Discord Developer Portal (página **Bot** da aplicação) — sem ele o Discord não avisa o bot quando alguém entra.
+- Permissão **Gerenciar Cargos (Manage Roles)** para o bot.
+- O **cargo do Aru acima do cargo Membro** na hierarquia do servidor (Configurações do servidor → Cargos); o Discord não deixa um bot entregar cargo igual ou acima do dele.
+- Um canal de texto de boas-vindas (ex.: `#boas-vindas`) onde o bot possa enviar mensagens — ou configure um com `/boasvindas`.
+
+Se algo disso faltar, o Aru registra o motivo no log e continua funcionando normalmente. Entradas repetidas da mesma pessoa em poucos minutos não geram boas-vindas duplicadas.
 
 Use `/seguranca` para configurar bloqueio de links, filtro de palavras, antispam e alertas de entradas em massa. A proteção contra spam aplica timeout de 1 minuto após seis mensagens em sete segundos. O Discord não permite apagar mensagens em lote com mais de 14 dias.
 
@@ -119,9 +133,3 @@ Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE) para mais det
 Feito com 🖤 pela **[Scarlet Studio](https://scarletstudio.com.br)** · Desenvolvido por [Jarod Silva](https://github.com/J64D)
 
 </div>
-
-## Limitações conhecidas
-
-- Hospedagem gratuita (Render free) hiberna após inatividade; o bot pode demorar a responder ao acordar.
-- Dados da comunidade em `data/community.json` resetam a cada redeploy — persistência em banco é o próximo passo (issue aberta).
-- Verificação oficial do app no Discord (equipe, Termos, Privacidade) ainda pendente.
