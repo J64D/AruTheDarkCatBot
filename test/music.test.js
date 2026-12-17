@@ -73,3 +73,77 @@ test('comandos de música registrados para o deploy', () => {
   assert.equal(play.options[0].name, 'busca');
   assert.equal(play.options[0].required, true);
 });
+
+// --- Timeout do /play: defer imediato ---
+const { execute } = require('../src/music');
+
+function mockInteraction(overrides = {}) {
+  const calls = [];
+  const interaction = {
+    commandName: 'play',
+    guildId: 'guild-1',
+    channelId: 'canal-1',
+    channel: { id: 'canal-1' },
+    user: { id: 'user-1' },
+    client: { user: { id: 'bot-1' } },
+    member: null,
+    guild: { id: 'guild-1', members: { me: null, fetch: async () => null } },
+    options: { getString: () => 'lofi' },
+    deferReply: async () => { calls.push('deferReply'); },
+    editReply: async content => { calls.push(['editReply', content]); },
+    reply: async () => { calls.push('reply'); },
+    followUp: async () => { calls.push('followUp'); },
+    ...overrides,
+  };
+  return { interaction, calls };
+}
+
+test('/play defere como primeira ação mesmo sem canal de voz e com member null', async () => {
+  const { interaction, calls } = mockInteraction();
+  await execute(interaction, { resolveTrack: async () => { throw new Error('não deveria buscar'); } });
+  assert.equal(calls[0], 'deferReply');
+  assert.deepEqual(calls[1], ['editReply', 'Entre em um canal de voz antes de pedir uma música.']);
+  assert.ok(!calls.includes('reply'));
+});
+
+test('/play busca o membro quando member vem parcial sem voice', async () => {
+  const voiceChannel = { id: 'voz-1', permissionsFor: () => ({ has: () => true }) };
+  const { interaction, calls } = mockInteraction({
+    member: { voice: undefined },
+    guild: {
+      id: 'guild-1',
+      members: {
+        me: { id: 'bot-1' },
+        fetch: async id => (id === 'user-1' ? { voice: { channel: voiceChannel } } : null),
+      },
+    },
+  });
+  await execute(interaction, {
+    resolveTrack: async () => null,
+    queues: new Map(),
+  });
+  assert.equal(calls[0], 'deferReply');
+  assert.match(calls[1][1], /Não encontrei essa música/);
+});
+
+test('/play responde editReply quando a busca falha', async () => {
+  const voiceChannel = { id: 'voz-1', permissionsFor: () => ({ has: () => true }) };
+  const { interaction, calls } = mockInteraction({
+    member: { voice: { channel: voiceChannel } },
+    guild: { id: 'guild-1', members: { me: { id: 'bot-1' }, fetch: async () => null } },
+  });
+  await execute(interaction, {
+    resolveTrack: async () => { throw new Error('Status code: 403'); },
+    queues: new Map(),
+  });
+  assert.equal(calls[0], 'deferReply');
+  assert.match(calls[1][1], /bloqueou temporariamente/);
+});
+
+test('/play não quebra se o defer falhar (interação expirada)', async () => {
+  const { interaction, calls } = mockInteraction({
+    deferReply: async () => { calls.push('deferReply'); throw new Error('Unknown interaction'); },
+  });
+  await execute(interaction, { resolveTrack: async () => null });
+  assert.deepEqual(calls, ['deferReply']);
+});
