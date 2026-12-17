@@ -4,7 +4,7 @@ const { Readable } = require('node:stream');
 const { _internals } = require('../src/music');
 const { commands } = require('../src/commands');
 
-const { classifyQuery, formatDuration, friendlyMusicError, playNext, resolveTrack, withTimeout } = _internals;
+const { classifyQuery, formatDuration, friendlyMusicError, playNext, resolveTrack, resolveYtDlpPath, withTimeout } = _internals;
 
 test('classifyQuery distingue link de vídeo, playlist, outro site e busca', () => {
   assert.equal(classifyQuery('https://www.youtube.com/watch?v=abc').kind, 'youtube-video');
@@ -233,4 +233,22 @@ test('playNext toca a faixa quando o stream entrega áudio', async () => {
   });
   assert.equal(queue.player.played.metadata, track);
   assert.match(sent[0], /Tocando agora: \*\*Música Y\*\*/);
+});
+
+// --- Build no Render: yt-dlp standalone, sem Python ---
+test('resolveYtDlpPath prefere YT_DLP_PATH, depois bin/ local, depois PATH', () => {
+  assert.equal(resolveYtDlpPath({ YT_DLP_PATH: '/opt/yt-dlp' }, () => true), '/opt/yt-dlp');
+  assert.match(resolveYtDlpPath({}, () => true), /bin[/\\]yt-dlp(\.exe)?$/);
+  assert.equal(resolveYtDlpPath({}, () => false), 'yt-dlp');
+});
+
+test('script de download escolhe o asset standalone certo por plataforma', () => {
+  const { assetForPlatform, expectedHash } = require('../scripts/baixar-yt-dlp');
+  assert.equal(assetForPlatform('linux', 'x64'), 'yt-dlp_linux');
+  assert.equal(assetForPlatform('linux', 'arm64'), 'yt-dlp_linux_aarch64');
+  assert.equal(assetForPlatform('win32', 'x64'), 'yt-dlp.exe');
+  assert.equal(assetForPlatform('freebsd', 'x64'), null);
+  const sums = `${'a'.repeat(64)}  yt-dlp_linux\n${'b'.repeat(64)}  yt-dlp.exe\n`;
+  assert.equal(expectedHash(sums, 'yt-dlp_linux'), 'a'.repeat(64));
+  assert.equal(expectedHash(sums, 'yt-dlp_macos'), null);
 });
