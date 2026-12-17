@@ -1,5 +1,7 @@
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const { EmbedBuilder } = require('discord.js');
-const youtubedl = require('youtube-dl-exec');
 const {
   AudioPlayerStatus,
   createAudioPlayer,
@@ -73,27 +75,78 @@ function withTimeout(promise, ms, label) {
   return Promise.race([guarded, timeout]).finally(() => clearTimeout(timer));
 }
 
-// Busca metadados com yt-dlp (binário baixado no npm install pelo
-// youtube-dl-exec). --flat-playlist evita extrair formatos: rápido e leve.
-async function runYtDlpJson(target) {
-  const subprocess = youtubedl.exec(target, {
-    dumpSingleJson: true,
-    flatPlaylist: true,
-    noPlaylist: true,
-    noWarnings: true,
-    skipDownload: true,
-    socketTimeout: 10,
-    retries: 1,
-    extractorRetries: 1,
+// Caminho do yt-dlp: YT_DLP_PATH > bin/yt-dlp do projeto (binário standalone
+// baixado no postinstall, sem depender de Python) > "yt-dlp" no PATH (dev).
+function resolveYtDlpPath(env = process.env, exists = fs.existsSync) {
+  if (env.YT_DLP_PATH) return env.YT_DLP_PATH;
+  const local = path.join(__dirname, '..', 'bin', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+  return exists(local) ? local : 'yt-dlp';
+}
+
+function spawnYtDlp(args, spawnFn = spawn) {
+  const subprocess = spawnFn(resolveYtDlpPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  // Erro de spawn (binário ausente) e EPIPE no stdout nunca podem virar
+  // exceção não tratada: quem chama decide pelo exit/error.
+  subprocess.stdout?.on('error', () => {});
+  subprocess.stderr?.on('data', () => {});
+  return subprocess;
+}
+
+// Busca metadados com yt-dlp. --flat-playlist evita extrair formatos:
+// rápido e leve. Rejeita com o stderr anexado pra mensagem amigável.
+function runYtDlpJson(target, spawnFn = spawn) {
+  const args = [
+    '--dump-single-json',
+    '--flat-playlist',
+    '--no-playlist',
+    '--no-warnings',
+    '--skip-download',
+    '--socket-timeout', '10',
+    '--retries', '1',
+    '--extractor-retries', '1',
+    '--', target,
+  ];
+  return new Promise((resolve, reject) => {
+    let subprocess;
+    try {
+      subprocess = spawnYtDlp(args, spawnFn);
+    } catch (error) {
+      return reject(error);
+    }
+    let stdout = '';
+    let stderrTail = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { subprocess.kill('SIGKILL'); } catch { /* já encerrou */ }
+      reject(new Error('A consulta ao YouTube demorou demais'));
+    }, 30_000);
+    timer.unref?.();
+    subprocess.stdout?.on('data', chunk => { stdout += chunk; });
+    subprocess.stderr?.on('data', chunk => { stderrTail = `${stderrTail}${chunk}`.slice(-2000); });
+    subprocess.on('error', error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    subprocess.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const error = new Error(stderrTail.trim() || `yt-dlp encerrou com código ${code}`);
+        error.stderr = stderrTail;
+        return reject(error);
+      }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        reject(new Error('Resposta inesperada do yt-dlp ao consultar o YouTube.'));
+      }
+    });
   });
-  subprocess.catch(() => {});
-  try {
-    const { stdout } = await withTimeout(subprocess, 30_000, 'A consulta ao YouTube');
-    return JSON.parse(stdout);
-  } catch (error) {
-    try { subprocess.kill('SIGKILL'); } catch { /* já encerrou */ }
-    throw error;
-  }
 }
 
 // Resolve nome ou link do YouTube para { title, url, duration }.
@@ -121,18 +174,21 @@ async function resolveTrack(query, runner = runYtDlpJson) {
 
 // Stream de áudio via yt-dlp em pipe (stdout). O @discordjs/voice transcodifica
 // com ffmpeg (ffmpeg-static). Erros do processo são capturados e nunca viram
-// unhandledRejection: a promise do execa ganha catch e o stderr é guardado.
-function createAudioStream(track) {
-  const subprocess = youtubedl.exec(track.url, {
-    format: 'bestaudio/best',
-    output: '-',
-    noPlaylist: true,
-    noWarnings: true,
-    socketTimeout: 15,
-    retries: 2,
-    fragmentRetries: 2,
-  });
-  subprocess.catch(() => {});
+// exceção não tratada: o stderr é guardado pra mensagem amigável.
+function createAudioStream(track, spawnFn = spawn) {
+  const subprocess = spawnYtDlp([
+    '-f', 'bestaudio/best',
+    '-o', '-',
+    '--no-playlist',
+    '--no-warnings',
+    '--socket-timeout', '15',
+    '--retries', '2',
+    '--fragment-retries', '2',
+    '--', track.url,
+  ], spawnFn);
+  // Falha de spawn é tratada por waitForFirstBytes via 'exit'/'error';
+  // este listener só evita exceção não tratada se ninguém estiver ouvindo.
+  subprocess.on('error', () => {});
   let stderrTail = '';
   subprocess.stderr?.on('data', chunk => {
     stderrTail = `${stderrTail}${chunk}`.slice(-2000);
@@ -182,10 +238,13 @@ function waitForFirstBytes(audio, ms = 30_000) {
       stream.removeListener('readable', onReadable);
       stream.removeListener('error', onError);
       subprocess?.removeListener?.('exit', onExit);
+      subprocess?.removeListener?.('error', onError);
     };
     stream.once('readable', onReadable);
     stream.once('error', onError);
     subprocess?.once?.('exit', onExit);
+    // Spawn que falha (binário ausente) emite 'error' e pode não emitir 'exit'.
+    subprocess?.once?.('error', onError);
   });
 }
 
@@ -402,6 +461,7 @@ module.exports = {
     friendlyMusicError,
     playNext,
     resolveTrack,
+    resolveYtDlpPath,
     waitForFirstBytes,
     withTimeout,
   },
