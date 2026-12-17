@@ -15,13 +15,15 @@ const {
 
 const queues = new Map();
 
-// Clientes do player do YouTube tentados em ordem na extração. O cliente
-// padrão toma bloqueio anti-bot ("Failed to extract any player response",
-// sign-in, 429) a partir de IP de datacenter (Render); clientes alternativos
-// costumam passar sem PO token/cookies. null = padrão do yt-dlp, por último.
-// Ordem por teste real (17/12/2026): tv_embedded entregou áudio (formato 251)
-// enquanto android_vr tomou 403 no download e ios não ofereceu formato.
-const YOUTUBE_PLAYER_CLIENTS = ['tv_embedded', 'android_vr', 'ios', 'tv', 'web_safari', 'mweb', null];
+// Cadeia CURTA de clientes do YouTube: em 17/12/2026 a cadeia longa (7
+// clientes) falhou inteira no Render ("Failed to extract any player
+// response", bytes=0) e deixou o bot ~2m40 calado. Agora são 2 tentativas
+// rápidas (timeout curto) e, se o YouTube bloquear o IP do servidor, cai
+// pra mesma música no SoundCloud via yt-dlp (scsearch), sem cookies/proxy.
+const YOUTUBE_PLAYER_CLIENTS = ['tv_embedded', 'android_vr'];
+const YOUTUBE_ATTEMPT_TIMEOUT_MS = 8_000;
+const SOUNDCLOUD_RESOLVE_TIMEOUT_MS = 12_000;
+const SOUNDCLOUD_MAX_CANDIDATES = 3;
 
 function playerClientArgs(client) {
   return client ? ['--extractor-args', `youtube:player_client=${client}`] : [];
@@ -120,16 +122,16 @@ function spawnYtDlp(args, spawnFn = spawn) {
 
 // Busca metadados com yt-dlp. --flat-playlist evita extrair formatos:
 // rápido e leve. Rejeita com o stderr anexado pra mensagem amigável.
-function runYtDlpJson(target, spawnFn = spawn, client = null) {
+function runYtDlpJson(target, spawnFn = spawn, client = null, timeoutMs = YOUTUBE_ATTEMPT_TIMEOUT_MS) {
   const args = [
     '--dump-single-json',
     '--flat-playlist',
     '--no-playlist',
     '--no-warnings',
     '--skip-download',
-    '--socket-timeout', '10',
-    '--retries', '1',
-    '--extractor-retries', '1',
+    '--socket-timeout', '5',
+    '--retries', '0',
+    '--extractor-retries', '0',
     ...playerClientArgs(client),
     '--', target,
   ];
@@ -147,8 +149,8 @@ function runYtDlpJson(target, spawnFn = spawn, client = null) {
       if (settled) return;
       settled = true;
       try { subprocess.kill('SIGKILL'); } catch { /* já encerrou */ }
-      reject(new Error('A consulta ao YouTube demorou demais'));
-    }, 30_000);
+      reject(new Error('A consulta demorou demais'));
+    }, timeoutMs);
     timer.unref?.();
     subprocess.stdout?.on('data', chunk => { stdout += chunk; });
     subprocess.stderr?.on('data', chunk => { stderrTail = `${stderrTail}${chunk}`.slice(-2000); });
@@ -170,14 +172,61 @@ function runYtDlpJson(target, spawnFn = spawn, client = null) {
       try {
         resolve(JSON.parse(stdout));
       } catch {
-        reject(new Error('Resposta inesperada do yt-dlp ao consultar o YouTube.'));
+        reject(new Error('Resposta inesperada do yt-dlp ao consultar a fonte.'));
       }
     });
   });
 }
 
-// Resolve nome ou link do YouTube para { title, url, duration }.
-async function resolveTrack(query, runner = (target, client) => runYtDlpJson(target, spawn, client)) {
+// Candidatos no SoundCloud pra mesma música. Teste real 17/12/2026:
+// "Evanescence Bring Me To Life" — o 1º resultado oficial é DRM (não toca)
+// e há prévias de 30s; os seguintes (uploads de terceiros, 3:30+) entregam
+// áudio. Por isso busca 5, descarta <60s (prévia) e quem chama tenta até
+// SOUNDCLOUD_MAX_CANDIDATES pulando DRM/falha. Pode ser cover/remix.
+async function resolveSoundCloudCandidates(query, runner, referenceDuration) {
+  const run = runner ?? ((target, client, timeoutMs) => runYtDlpJson(target, spawn, client, timeoutMs));
+  const info = await run(`scsearch5:${query}`, null, SOUNDCLOUD_RESOLVE_TIMEOUT_MS);
+  const entries = Array.isArray(info?.entries) ? info.entries : (info ? [info] : []);
+  const candidates = entries
+    .filter(entry => entry && (entry.webpage_url || entry.url) && Number(entry.duration) >= 60)
+    .map(entry => ({
+      title: entry.uploader && !String(entry.title ?? '').toLowerCase().includes(String(entry.uploader).toLowerCase())
+        ? `${entry.uploader} - ${entry.title || 'Sem título'}`
+        : (entry.title || 'Sem título'),
+      url: entry.webpage_url || entry.url,
+      duration: entry.duration,
+      source: 'soundcloud',
+      query,
+    }));
+  if (Number.isFinite(referenceDuration) && referenceDuration > 0) {
+    candidates.sort((a, b) => Math.abs(a.duration - referenceDuration) - Math.abs(b.duration - referenceDuration));
+  }
+  return candidates;
+}
+
+// Título de um link do YouTube via oEmbed (não extrai player, costuma
+// passar mesmo com anti-bot na extração) pra buscar no SoundCloud.
+async function fetchYoutubeOEmbedTitle(url, fetchFn = globalThis.fetch) {
+  if (!fetchFn) return null;
+  try {
+    const response = await withTimeout(
+      fetchFn(`https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`),
+      5_000,
+      'A consulta ao título do vídeo',
+    );
+    if (!response?.ok) return null;
+    const data = await response.json();
+    return data?.title || null;
+  } catch {
+    return null;
+  }
+}
+
+// Resolve nome ou link do YouTube para { title, url, duration, source }.
+// Cadeia curta e rápida; se o YouTube bloquear já na resolução, cai pro
+// SoundCloud pelo nome buscado ou pelo título do link (oEmbed).
+async function resolveTrack(query, runner, deps = {}) {
+  const run = runner ?? ((target, client, timeoutMs) => runYtDlpJson(target, spawn, client, timeoutMs));
   const classified = classifyQuery(query);
   if (classified.kind === 'empty') throw new Error('Informe o nome da música ou um link do YouTube.');
   if (classified.kind === 'youtube-playlist') {
@@ -187,34 +236,48 @@ async function resolveTrack(query, runner = (target, client) => runYtDlpJson(tar
     throw new Error('Só consigo tocar do YouTube: mande um link do YouTube ou o nome da música.');
   }
   const target = classified.kind === 'search' ? `ytsearch1:${classified.query}` : classified.url;
-  // Busca flat costuma passar no primeiro cliente; link direto extrai o
-  // player e pode tomar anti-bot — aí tenta os próximos clientes.
+  const clients = classified.kind === 'search' ? [YOUTUBE_PLAYER_CLIENTS[0]] : YOUTUBE_PLAYER_CLIENTS;
   let info;
   let lastError;
-  for (const client of YOUTUBE_PLAYER_CLIENTS) {
+  for (const client of clients) {
     try {
-      info = await runner(target, client);
-      if (client !== YOUTUBE_PLAYER_CLIENTS[0]) {
-        console.log(`[música] resolução funcionou com cliente ${clientLabel(client)}`);
-      }
+      info = await run(target, client, YOUTUBE_ATTEMPT_TIMEOUT_MS);
       lastError = null;
       break;
     } catch (error) {
       lastError = error;
-      console.error(`[música] resolução falhou com cliente ${clientLabel(client)}: ${String(error?.message ?? error).slice(0, 300)}`);
+      console.error(`[música] resolução YouTube falhou com cliente ${clientLabel(client)}: ${String(error?.message ?? error).slice(0, 300)}`);
       if (!isFallbackWorthyError(error)) throw error;
     }
   }
+  const entry = !lastError && info ? (Array.isArray(info.entries) ? info.entries[0] : info) : null;
+  if (entry && (entry.webpage_url || entry.url || classified.url)) {
+    return {
+      title: entry.title || 'Sem título',
+      url: entry.webpage_url || entry.url || classified.url,
+      duration: entry.duration,
+      source: 'youtube',
+      query: classified.kind === 'search' ? classified.query : (entry.title || classified.query),
+    };
+  }
+  // YouTube bloqueou na resolução (ou não achou): tenta SoundCloud.
+  const title = classified.kind === 'search'
+    ? classified.query
+    : await (deps.fetchOEmbedTitle ?? fetchYoutubeOEmbedTitle)(classified.url, deps.fetchFn);
+  if (title) {
+    try {
+      const candidates = await (deps.resolveSoundCloudCandidates
+        ?? ((q, d) => resolveSoundCloudCandidates(q, run, d)))(title, undefined);
+      if (candidates.length) {
+        console.log(`[música] resolução caiu pro SoundCloud: ${candidates[0].title}`);
+        return { ...candidates[0], alternates: candidates.slice(1), fallback: true };
+      }
+    } catch (error) {
+      console.error(`[música] busca no SoundCloud falhou: ${String(error?.message ?? error).slice(0, 300)}`);
+    }
+  }
   if (lastError) throw lastError;
-  const entry = Array.isArray(info?.entries) ? info.entries[0] : info;
-  if (!entry) return null;
-  const url = entry.webpage_url || entry.url || classified.url;
-  if (!url) return null;
-  return {
-    title: entry.title || 'Sem título',
-    url,
-    duration: entry.duration,
-  };
+  return null;
 }
 
 // Stream de áudio via yt-dlp em pipe (stdout). O @discordjs/voice transcodifica
@@ -226,10 +289,10 @@ function createAudioStream(track, spawnFn = spawn, client = null) {
     '-o', '-',
     '--no-playlist',
     '--no-warnings',
-    '--socket-timeout', '15',
-    '--retries', '1',
-    '--fragment-retries', '2',
-    ...playerClientArgs(client),
+    '--socket-timeout', '8',
+    '--retries', '0',
+    '--fragment-retries', '1',
+    ...(track.source === 'soundcloud' ? [] : playerClientArgs(client)),
     '--', track.url,
   ], spawnFn);
   // Falha de spawn é tratada por waitForFirstBytes via 'exit'/'error';
@@ -315,37 +378,67 @@ function waitForFirstBytes(audio, ms = 30_000) {
   });
 }
 
-// Tenta abrir o stream com cada cliente do player em ordem. Só retorna
-// quando bytes reais de áudio chegam; falha antes disso (anti-bot, 429,
-// 403, exit != 0 com 0 bytes) cai pro próximo cliente. Se todos falharem,
-// rejeita com o último erro (stderr anexado) pra mensagem amigável.
+// Tenta abrir o stream: cadeia curta do YouTube (timeout curto por
+// cliente) e, se bloquear, candidatos do SoundCloud pra mesma música
+// (pulando DRM/prévia/falha). Só retorna com bytes reais de áudio.
 async function openAudioStreamWithFallback(track, deps = {}) {
-  const clients = deps.clients ?? YOUTUBE_PLAYER_CLIENTS;
   const createStream = deps.createStream ?? ((t, client) => createAudioStream(t, spawn, client));
   const waitBytes = deps.waitForFirstBytes ?? waitForFirstBytes;
-  const timeoutMs = deps.firstBytesTimeoutMs ?? 25_000;
-  let lastError;
-  for (const client of clients) {
-    const label = clientLabel(client);
-    console.log(`[música] tentando extrair áudio com cliente ${label}: ${track.title}`);
+  const timeoutMs = deps.firstBytesTimeoutMs ?? YOUTUBE_ATTEMPT_TIMEOUT_MS;
+
+  const tryCandidate = async (candidate, client, label) => {
+    console.log(`[música] tentando extrair áudio (${label}): ${candidate.title}`);
     let audio;
     try {
-      audio = createStream(track, client);
+      audio = createStream(candidate, client);
       deps.onProcess?.(audio?.process ?? null);
       await waitBytes(audio, timeoutMs);
-      console.log(`[música] extração funcionou com cliente ${label}: ${track.title}`);
-      return { ...audio, client };
+      console.log(`[música] extração funcionou (${label}): ${candidate.title}`);
+      return { ...audio, client, source: candidate.source ?? 'youtube', track: candidate };
     } catch (error) {
-      lastError = error;
       const detail = String(error?.stderr || error?.message || error).trim().slice(-300);
-      console.error(`[música] cliente ${label} falhou antes de entregar áudio: ${detail}`);
+      console.error(`[música] ${label} falhou antes de entregar áudio: ${detail}`);
       try { audio?.process?.kill('SIGKILL'); } catch { /* já encerrou */ }
       try { audio?.stream?.destroy?.(); } catch { /* já destruído */ }
-      if (!isFallbackWorthyError(error)) throw error;
+      throw error;
+    }
+  };
+
+  let lastError;
+  if (track.source !== 'soundcloud') {
+    for (const client of (deps.clients ?? YOUTUBE_PLAYER_CLIENTS)) {
+      try {
+        return await tryCandidate(track, client, `YouTube/${clientLabel(client)}`);
+      } catch (error) {
+        lastError = error;
+        if (!isFallbackWorthyError(error)) throw error;
+      }
+    }
+    console.error(`[música] YouTube bloqueou "${track.title}"; tentando SoundCloud`);
+  }
+
+  // Fonte alternativa: candidatos já resolvidos ou busca agora pelo título.
+  let candidates = track.source === 'soundcloud'
+    ? [track, ...(track.alternates ?? [])]
+    : [];
+  if (!candidates.length && deps.resolveSoundCloudCandidates) {
+    try {
+      candidates = await deps.resolveSoundCloudCandidates(track.query || track.title, track.duration);
+    } catch (error) {
+      console.error(`[música] busca no SoundCloud falhou: ${String(error?.message ?? error).slice(0, 300)}`);
+      lastError = lastError ?? error;
     }
   }
-  const error = lastError ?? new Error('Nenhum cliente do YouTube entregou áudio.');
-  console.error(`[música] todos os clientes falharam pra "${track.title}" (bloqueio anti-bot do YouTube ao servidor?)`);
+  for (const candidate of candidates.slice(0, SOUNDCLOUD_MAX_CANDIDATES)) {
+    try {
+      const audio = await tryCandidate(candidate, null, 'SoundCloud');
+      return { ...audio, fallback: track.source !== 'soundcloud' || candidate !== track };
+    } catch (error) {
+      lastError = error; // DRM/prévia/falha: próximo candidato
+    }
+  }
+  const error = lastError ?? new Error('Nenhuma fonte entregou áudio.');
+  console.error(`[música] nenhuma fonte entregou áudio pra "${track.title}"`);
   throw error;
 }
 
@@ -403,6 +496,8 @@ async function playNext(guildId, deps = {}) {
       logVoice(queue, `iniciando faixa: ${track.title}`);
       const audio = await openAudioStreamWithFallback(track, {
         ...deps,
+        resolveSoundCloudCandidates: deps.resolveSoundCloudCandidates
+          ?? ((q, d) => resolveSoundCloudCandidates(q, deps.runner, d)),
         onProcess: subprocess => { queue.currentProcess = subprocess; },
       });
       queue.currentProcess = audio.process ?? null;
@@ -411,12 +506,15 @@ async function playNext(guildId, deps = {}) {
         killCurrentProcess(queue);
         return;
       }
-      logVoice(queue, `primeiros bytes de áudio recebidos (cliente ${clientLabel(audio.client)}): ${track.title}`);
+      const playing = audio.track ?? track;
+      logVoice(queue, `primeiros bytes de áudio recebidos (fonte ${audio.source ?? 'youtube'}): ${playing.title}`);
       const resource = deps.createResource
-        ? deps.createResource(audio.stream, track)
-        : createAudioResource(audio.stream, { inputType: StreamType.Arbitrary, metadata: track });
+        ? deps.createResource(audio.stream, playing)
+        : createAudioResource(audio.stream, { inputType: StreamType.Arbitrary, metadata: playing });
       queue.player.play(resource);
-      queue.textChannel.send(`🎶 Tocando agora: **${track.title}**`).catch(() => {});
+      queue.textChannel.send(audio.source === 'soundcloud'
+        ? `🎶 YouTube bloqueou aqui, tocando versão do SoundCloud: **${playing.title}** (pode ser cover/remix).`
+        : `🎶 Tocando agora: **${playing.title}**`).catch(() => {});
     } catch (error) {
       console.error('Falha ao reproduzir faixa:', error);
       killCurrentProcess(queue);
@@ -534,7 +632,7 @@ async function executePlay(interaction, deps = {}) {
   try {
     // Timeout de segurança além dos internos da busca; a resolução pode
     // tentar mais de um cliente do player se tomar bloqueio anti-bot.
-    track = await withTimeout(resolve(query), 90_000, 'A busca da música');
+    track = await withTimeout(resolve(query), 35_000, 'A busca da música');
     if (!track) return interaction.editReply('Não encontrei essa música. Tente outro nome ou um link do YouTube.');
   } catch (error) {
     console.error('Falha ao buscar musica:', error);
@@ -615,8 +713,12 @@ module.exports = {
     formatDuration,
     friendlyMusicError,
     isFallbackWorthyError,
+    fetchYoutubeOEmbedTitle,
     openAudioStreamWithFallback,
     playerClientArgs,
+    resolveSoundCloudCandidates,
+    SOUNDCLOUD_MAX_CANDIDATES,
+    YOUTUBE_ATTEMPT_TIMEOUT_MS,
     playNext,
     YOUTUBE_PLAYER_CLIENTS,
     resolveTrack,
