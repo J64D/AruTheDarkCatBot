@@ -4,7 +4,7 @@ const { Readable } = require('node:stream');
 const { _internals } = require('../src/music');
 const { commands } = require('../src/commands');
 
-const { classifyQuery, formatDuration, friendlyMusicError, playNext, resolveTrack, resolveYtDlpPath, withTimeout } = _internals;
+const { classifyQuery, formatDuration, friendlyMusicError, openAudioStreamWithFallback, playNext, playerClientArgs, resolveTrack, resolveYtDlpPath, withTimeout, YOUTUBE_PLAYER_CLIENTS } = _internals;
 
 test('classifyQuery distingue link de vídeo, playlist, outro site e busca', () => {
   assert.equal(classifyQuery('https://www.youtube.com/watch?v=abc').kind, 'youtube-video');
@@ -280,4 +280,110 @@ test('waitForVoiceReady resolve de imediato se já estiver Ready', async () => {
   const { waitForVoiceReady } = _internals;
   const queue = { guildId: 'g', connection: { state: { status: 'ready' } } };
   assert.equal(await waitForVoiceReady(queue, async () => { throw new Error('não deveria esperar'); }), true);
+});
+
+// --- Bloqueio anti-bot na extração: cadeia de clientes do player ---
+test('cadeia de clientes começa nos alternativos e termina no default', () => {
+  assert.deepEqual(YOUTUBE_PLAYER_CLIENTS, ['tv_embedded', 'android_vr', 'ios', 'tv', 'web_safari', 'mweb', null]);
+  assert.deepEqual(playerClientArgs('ios'), ['--extractor-args', 'youtube:player_client=ios']);
+  assert.deepEqual(playerClientArgs(null), []);
+});
+
+test('friendlyMusicError traduz Failed to extract any player response como anti-bot', () => {
+  assert.match(
+    friendlyMusicError(new Error('ERROR: [youtube] abc: Failed to extract any player response')),
+    /bloqueou temporariamente/,
+  );
+});
+
+test('fallback: primeiro cliente falha sem bytes, segundo entrega áudio', async () => {
+  const track = { title: 'Música F', url: 'https://youtube.com/watch?v=f', duration: 10 };
+  const tried = [];
+  const audio = await openAudioStreamWithFallback(track, {
+    clients: ['android_vr', 'ios'],
+    createStream: (t, client) => {
+      tried.push(client);
+      if (client === 'android_vr') {
+        return { stream: Readable.from([]), process: null, getStderr: () => 'Failed to extract any player response' };
+      }
+      return { stream: Readable.from([Buffer.from('audio')]), process: null, getStderr: () => '' };
+    },
+  });
+  assert.deepEqual(tried, ['android_vr', 'ios']);
+  assert.equal(audio.client, 'ios');
+});
+
+test('fallback: todos os clientes falham e o erro sobe pra mensagem amigável', async () => {
+  const track = { title: 'Música G', url: 'https://youtube.com/watch?v=g', duration: 10 };
+  const tried = [];
+  await assert.rejects(
+    openAudioStreamWithFallback(track, {
+      clients: ['android_vr', 'ios', null],
+      createStream: (t, client) => {
+        tried.push(client);
+        throw new Error('ERROR: Sign in to confirm you’re not a bot');
+      },
+    }),
+    /not a bot/,
+  );
+  assert.deepEqual(tried, ['android_vr', 'ios', null]);
+});
+
+test('fallback não insiste em outro cliente pra vídeo indisponível', async () => {
+  const track = { title: 'Música H', url: 'https://youtube.com/watch?v=h', duration: 10 };
+  let calls = 0;
+  await assert.rejects(
+    openAudioStreamWithFallback(track, {
+      clients: ['android_vr', 'ios'],
+      createStream: () => { calls += 1; throw new Error('Video unavailable'); },
+    }),
+    /unavailable/,
+  );
+  assert.equal(calls, 1);
+});
+
+test('playNext anuncia Tocando agora só após fallback entregar bytes', async () => {
+  const track = { title: 'Música I', url: 'https://youtube.com/watch?v=i', duration: 10 };
+  const { queue, sent } = mockQueue([track]);
+  queue.guildId = 'guild-1';
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    clients: ['android_vr', 'tv'],
+    createStream: (t, client) => (client === 'android_vr'
+      ? { stream: Readable.from([]), process: null, getStderr: () => 'HTTP Error 403: Forbidden' }
+      : { stream: Readable.from([Buffer.from('audio')]), process: null, getStderr: () => '' }),
+    createResource: (stream, t) => ({ stream, metadata: t }),
+  });
+  assert.equal(queue.player.played.metadata, track);
+  assert.deepEqual(sent, ['🎶 Tocando agora: **Música I**']);
+});
+
+test('playNext com todos os clientes bloqueados avisa anti-bot e sai da voz', async () => {
+  const track = { title: 'Música J', url: 'https://youtube.com/watch?v=j', duration: 10 };
+  const { queue, sent } = mockQueue([track]);
+  queue.guildId = 'guild-1';
+  const queues = new Map([['guild-1', queue]]);
+  await playNext('guild-1', {
+    queues,
+    clients: ['android_vr', 'ios'],
+    createStream: () => { throw new Error('Failed to extract any player response'); },
+  });
+  assert.equal(queue.connection.destroyed, true);
+  assert.equal(queues.has('guild-1'), false);
+  assert.match(sent[0], /Não consegui reproduzir/);
+  assert.match(sent[0], /bloqueou temporariamente/);
+  assert.match(sent[0], /Saindo do canal de voz/);
+});
+
+test('resolveTrack tenta o próximo cliente quando a resolução toma anti-bot', async () => {
+  const tried = [];
+  const runner = async (target, client) => {
+    tried.push(client);
+    if (client === 'tv_embedded') throw new Error('Failed to extract any player response');
+    return { title: 'Vídeo', webpage_url: target, duration: 60 };
+  };
+  const track = await resolveTrack('https://www.youtube.com/watch?v=abc', runner);
+  assert.equal(track.title, 'Vídeo');
+  assert.deepEqual(tried, ['tv_embedded', 'android_vr']);
 });
