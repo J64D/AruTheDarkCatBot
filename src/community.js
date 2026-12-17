@@ -9,6 +9,7 @@ const {
   PermissionFlagsBits,
   SlashCommandBuilder,
 } = require('discord.js');
+const welcome = require('./welcome');
 
 const dataDirectory = path.join(__dirname, '..', 'data');
 const dataFile = path.join(dataDirectory, 'community.json');
@@ -451,14 +452,9 @@ async function onMessage(message) {
 
 async function onMemberAdd(member) {
   const server = guildData(member.guild.id);
-  const welcomeChannel = server.welcomeChannelId ? member.guild.channels.cache.get(server.welcomeChannelId) : null;
-  if (welcomeChannel?.isTextBased()) {
-    const embed = new EmbedBuilder().setColor(0xc8102e).setTitle('🌑 Uma nova sombra chegou!')
-      .setDescription(`Boas-vindas, ${member}! Explore o servidor, conheça a comunidade e use \`/ajuda\` para descobrir o Aru.`)
-      .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
-      .setFooter({ text: `${member.guild.name} • membro ${member.guild.memberCount}` });
-    await welcomeChannel.send({ embeds: [embed] }).catch(() => {});
-  }
+  // Cargo de entrada ("Membro") + mensagem de boas-vindas; erros são logados sem quebrar.
+  const { channelId } = await welcome.handleMemberAdd(member, { configuredChannelId: server.welcomeChannelId });
+  const welcomeChannel = channelId ? member.guild.channels.cache.get(channelId) : null;
   if (server.security.raidAlerts) {
     const now = Date.now();
     const recent = (joinWindows.get(member.guild.id) ?? []).filter(timestamp => now - timestamp < 15_000);
@@ -471,4 +467,4 @@ async function onMemberAdd(member) {
   }
 }
 
-module.exports = { commands, execute, onMessage, onMemberAdd, _internals: { addAchievement, cooldown, personalityLine, rewardLine, shopItems, trivia } };
+module.exports = { commands, execute, onMessage, onMemberAdd };

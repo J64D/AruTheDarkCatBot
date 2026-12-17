@@ -60,8 +60,8 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
     .addStringOption(o => o.setName('mensagem').setDescription('Texto do anuncio.').setMaxLength(2000).setRequired(true)),
   new SlashCommandBuilder()
-    .setName('play').setDescription('Toca ou adiciona uma música à fila.')
-    .addStringOption(o => o.setName('busca').setDescription('Nome da musica ou URL.').setRequired(true)),
+    .setName('play').setDescription('Toca uma música do YouTube ou adiciona à fila.')
+    .addStringOption(o => o.setName('busca').setDescription('Nome da música ou link do YouTube.').setRequired(true)),
   new SlashCommandBuilder()
     .setName('fila').setDescription('Mostra a fila de músicas.'),
   new SlashCommandBuilder()
