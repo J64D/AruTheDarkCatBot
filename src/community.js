@@ -255,12 +255,29 @@ async function execute(interaction) {
     memberData(guildId, target.id).reputation += 1;
     data.xp += 3;
     const lines = {
-      carinho: `💖 ${user} enviou um carinho para ${target}. Que gesto fofo!`,
-      brincar: `🎲 ${user} chamou ${target} para brincar. A aventura fica melhor em dupla!`,
-      abraco: `🫂 ${user} deu um abraço caloroso em ${target}.`,
+      carinho: [
+        `💖 ${user} enviou um carinho para ${target}. Que gesto fofo!`,
+        `🐾 ${user} fez carinho em ${target}. Até o Aru ronronou de leve... quase.`,
+        `🌑 ${user} presenteou ${target} com um carinho silencioso. Nas sombras, isso vale ouro.`,
+        `💖 ${user} acariciou ${target} bem atrás da orelha. Que momento mais adorável.`,
+        `🐈‍⬛ ${user} se roçou em ${target} com carinho. O Aru aprova esse afeto felino.`,
+        `✨ ${target} ganhou um carinho de ${user}. Guardado com carinho no coração e na lista de reputação.`,
+        `🖤 ${user} enviou um carinho sombrio e fofo para ${target}. Não se engane: eu estava observando.`,
+      ],
+      brincar: [
+        `🎲 ${user} chamou ${target} para brincar. A aventura fica melhor em dupla!`,
+        `🧶 ${user} chamou ${target} para brincar. O novelo de lã já está rolando pelas sombras.`,
+        `🐾 ${user} convidou ${target} para uma brincadeira. Prepare as patinhas e a coragem!`,
+        `🌑 ${target}, ${user} quer brincar com você. Esconda-se... ou venha logo, o Aru adora um esconde-esconde.`,
+        `🎾 ${user} jogou a bolinha para ${target}. Vem brincar antes que o Aru pegue para ele!`,
+        `😼 ${user} desafiou ${target} para brincar. Que vença o mais ágil... ou o mais fofo.`,
+        `🖤 ${user} arrastou ${target} para a brincadeira. Nas sombras, toda brincadeira vira aventura!`,
+      ],
+      abraco: [`🫂 ${user} deu um abraço caloroso em ${target}.`],
     };
+    const line = lines[commandName][Math.floor(Math.random() * lines[commandName].length)];
     save();
-    return interaction.reply({ content: `${lines[commandName]}\n**+1 reputação • +3 XP**`, allowedMentions: { users: [target.id] } });
+    return interaction.reply({ content: `${line}\n**+1 reputação • +3 XP**`, allowedMentions: { users: [target.id] } });
   }
 
   if (commandName === 'sonho' || commandName === 'sombras') {
