@@ -193,6 +193,11 @@ function createAudioStream(track, spawnFn = spawn) {
   subprocess.stderr?.on('data', chunk => {
     stderrTail = `${stderrTail}${chunk}`.slice(-2000);
   });
+  subprocess.on('close', code => {
+    if (code !== 0 && code !== null) {
+      console.error(`[voz] yt-dlp encerrou com código ${code}: ${stderrTail.trim().slice(-500) || '(sem stderr)'}`);
+    }
+  });
   return {
     stream: subprocess.stdout,
     process: subprocess,
@@ -253,10 +258,28 @@ function killCurrentProcess(queue) {
   queue.currentProcess = null;
 }
 
-function leaveVoice(guildId, queue, queueMap = queues) {
+function logVoice(queue, message) {
+  console.log(`[voz] guild=${queue.guildId ?? '?'} ${message}`);
+}
+
+function leaveVoice(guildId, queue, queueMap = queues, reason = 'fila encerrada') {
+  logVoice(queue, `saindo do canal de voz: ${reason}`);
   killCurrentProcess(queue);
   try { queue.connection.destroy(); } catch { /* conexão já destruída */ }
   queueMap.delete(guildId);
+}
+
+// Aguarda a conexão ficar Ready antes de tocar. Sem biblioteca de
+// criptografia de voz (libsodium-wrappers) a conexão nunca fica Ready,
+// o bot aparece "áudio desativado" e cai — por isso timeout aqui avisa
+// no canal e limpa, em vez de ficar mutado parado.
+async function waitForVoiceReady(queue, entersStateFn = entersState, ms = 20_000) {
+  const status = queue.connection?.state?.status;
+  if (!status || status === VoiceConnectionStatus.Ready) return true;
+  logVoice(queue, `aguardando conexão de voz ficar pronta (estado atual: ${status})`);
+  await entersStateFn(queue.connection, VoiceConnectionStatus.Ready, ms);
+  logVoice(queue, 'conexão de voz pronta');
+  return true;
 }
 
 async function playNext(guildId, deps = {}) {
@@ -268,13 +291,24 @@ async function playNext(guildId, deps = {}) {
     const track = queue.tracks.shift();
     if (!track) {
       queue.textChannel.send('Fila finalizada. Saindo do canal de voz.').catch(() => {});
-      leaveVoice(guildId, queue, queueMap);
+      leaveVoice(guildId, queue, queueMap, 'fila finalizada');
       return;
     }
     try {
+      await waitForVoiceReady(queue, deps.entersState ?? entersState, deps.voiceReadyTimeoutMs ?? 20_000);
+    } catch (error) {
+      console.error('[voz] Conexão de voz não ficou pronta a tempo:', error);
+      queue.tracks.length = 0;
+      queue.textChannel.send('Não consegui conectar no canal de voz a tempo. Confira as permissões **Conectar** e **Falar** do Aru nesse canal e tente de novo.').catch(() => {});
+      leaveVoice(guildId, queue, queueMap, 'timeout aguardando conexão de voz pronta');
+      return;
+    }
+    try {
+      logVoice(queue, `iniciando faixa: ${track.title}`);
       const audio = (deps.createStream ?? createAudioStream)(track);
       queue.currentProcess = audio.process ?? null;
       await waitForFirstBytes(audio);
+      logVoice(queue, `primeiros bytes de áudio recebidos: ${track.title}`);
       const resource = deps.createResource
         ? deps.createResource(audio.stream, track)
         : createAudioResource(audio.stream, { inputType: StreamType.Arbitrary, metadata: track });
@@ -302,26 +336,43 @@ async function playNext(guildId, deps = {}) {
 }
 
 function createQueue(guild, voiceChannel, textChannel) {
-  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Pause } });
+  // Play (não Pause): se o subscriber registrar um instante depois do
+  // play(), Pause deixava a faixa pausada pra sempre, sem som.
+  const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Play } });
   const connection = joinVoiceChannel({
     channelId: voiceChannel.id,
     guildId: guild.id,
     adapterCreator: guild.voiceAdapterCreator,
-    selfDeaf: true,
+    // selfDeaf: true fazia o bot aparecer com "áudio desativado".
+    selfDeaf: false,
+    selfMute: false,
   });
-  const queue = { player, connection, tracks: [], textChannel, currentProcess: null, starting: false };
+  const queue = { guildId: guild.id, player, connection, tracks: [], textChannel, currentProcess: null, starting: false };
   connection.subscribe(player);
+  logVoice(queue, `entrando no canal de voz ${voiceChannel.id}`);
+  connection.on('stateChange', (oldState, newState) => {
+    const reason = newState.status === VoiceConnectionStatus.Disconnected
+      ? ` (motivo: ${newState.reason ?? 'desconhecido'})`
+      : '';
+    logVoice(queue, `conexão ${oldState.status} -> ${newState.status}${reason}`);
+  });
+  player.on('stateChange', (oldState, newState) => {
+    if (oldState.status !== newState.status) {
+      logVoice(queue, `player ${oldState.status} -> ${newState.status}`);
+    }
+  });
   connection.on(VoiceConnectionStatus.Disconnected, async () => {
     try {
       await Promise.race([
         entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
         entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
       ]);
+      logVoice(queue, 'desconexão temporária, reconectando (troca de canal?)');
     } catch {
-      leaveVoice(guild.id, queue);
+      leaveVoice(guild.id, queue, queues, 'desconectado sem reconectar em 5s');
     }
   });
-  connection.on('error', error => console.error('Erro na conexão de voz:', error));
+  connection.on('error', error => console.error('[voz] Erro na conexão de voz:', error));
   player.on(AudioPlayerStatus.Idle, () => {
     killCurrentProcess(queue);
     void playNext(guild.id).catch(error => console.error('Erro ao avançar a fila:', error));
@@ -329,7 +380,7 @@ function createQueue(guild, voiceChannel, textChannel) {
   player.on('error', error => {
     // O player emite Idle logo após o erro; quem avança a fila é o Idle,
     // pra não pular duas faixas.
-    console.error('Erro no player de musica:', error);
+    console.error('[voz] Erro no player de musica:', error);
     killCurrentProcess(queue);
   });
   queues.set(guild.id, queue);
@@ -463,6 +514,7 @@ module.exports = {
     resolveTrack,
     resolveYtDlpPath,
     waitForFirstBytes,
+    waitForVoiceReady,
     withTimeout,
   },
 };
